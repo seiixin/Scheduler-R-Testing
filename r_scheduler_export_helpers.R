@@ -21,6 +21,21 @@ format_schedule_for_export <- function(schedule, data) {
   schedule[, intersect(required, names(schedule)), drop = FALSE]
 }
 
+# Map each schedule row to its candidate node_id via the
+# (offering, meeting, day, hour_start, room) key.  Rows whose placement is
+# legal but absent from the sampled candidate nodes get NA — callers keep the
+# full repaired schedule and simply skip NA ids during pheromone updates.
+attach_matched_node_ids <- function(schedule_df, nodes) {
+  if (is.null(schedule_df) || nrow(schedule_df) == 0L) return(schedule_df)
+  node_key  <- paste(nodes$offering_id, nodes$meeting_idx,
+                     nodes$day, nodes$hour_start, nodes$room_id, sep = "|")
+  node_lookup <- setNames(nodes$node_id, node_key)
+  keys <- paste(schedule_df$offering_id, schedule_df$meeting_idx,
+                schedule_df$day, schedule_df$hour_start, schedule_df$room_id, sep = "|")
+  schedule_df$node_id <- as.integer(node_lookup[keys])
+  schedule_df
+}
+
 validate_r_schedule <- function(schedule, data) {
 
   # ── Coverage ──────────────────────────────────────────────────────────────
@@ -213,6 +228,29 @@ validate_r_schedule <- function(schedule, data) {
     solo_mask & !is.na(schedule$student_count) & schedule$student_count > CLASS_SIZE_CAP
   )
 
+  # ── Faculty-course qualification ───────────────────────────────────────────
+  # A row violates when the assigned faculty is not listed in FacultyCourse for
+  # that course.  Rows whose course has no FacultyCourse entries at all fail
+  # the same membership test and are counted here, so source-data gaps can no
+  # longer hide behind a "0 violations" report.  This rule is reported (and
+  # exported) but deliberately EXCLUDED from hard_rules gating everywhere:
+  # faculty is fixed per offering at load time, so repair-by-rescheduling can
+  # never fix it — only adding the missing FacultyCourse rows can.
+  fac_course_qual_violations <- 0L
+  fc_raw <- if (!is.null(data$raw_data) && !is.null(data$raw_data$faculty_course))
+    data$raw_data$faculty_course else NULL
+  if (!is.null(fc_raw) &&
+      all(c("course_num", "faculty_num") %in% names(data$offerings))) {
+    off_course <- data$offerings$course_num[match(schedule$offering_id,
+                                                   data$offerings$offering_id)]
+    off_facnum <- data$offerings$faculty_num[match(schedule$offering_id,
+                                                   data$offerings$offering_id)]
+    fc_pairs   <- paste(fc_raw$Course, fc_raw$Faculty, sep = "|")
+    pair_keys  <- paste(off_course, off_facnum, sep = "|")
+    ok         <- !is.na(pair_keys)
+    fac_course_qual_violations <- sum(ok & !(pair_keys[ok] %in% fc_pairs))
+  }
+
   data.frame(
     rule = c("coverage", "end_by_20", "department_room", "room_capacity",
              "room_overlap", "faculty_overlap", "section_overlap",
@@ -222,7 +260,8 @@ validate_r_schedule <- function(schedule, data) {
              "faculty_availability",
              "split_meetings_different_days",
              "faculty_minimum_teaching_hours", "faculty_overtime_limit",
-             "faculty_total_waiting_time"),
+             "faculty_total_waiting_time",
+             "faculty_course_qualification"),
     violations = c(
       coverage_violations,
       sum(schedule$hour_end > 20L),
@@ -237,7 +276,8 @@ validate_r_schedule <- function(schedule, data) {
       sum(faculty_rules$teaching_hours < faculty_rules$FTE),
       sum(faculty_rules$overtime       > faculty_rules$max_overtime),
       sum(!is.na(faculty_rules$max_waiting_time) &
-            faculty_rules$total_waiting_time > faculty_rules$max_waiting_time)
+            faculty_rules$total_waiting_time > faculty_rules$max_waiting_time),
+      fac_course_qual_violations
     )
   )
 }
@@ -788,6 +828,9 @@ build_verified_r_schedule <- function(data, seed = 20260915L, max_attempts = 200
   # by rescheduling.  Blocking on it would cause all 200 attempts to fail.
   # faculty_availability and workload rules are also excluded for the same
   # reason — they depend on FacultyTime windows that may be over-restrictive.
+  # faculty_course_qualification is likewise excluded: faculty is fixed per
+  # offering at load time, so rescheduling cannot repair qualification gaps;
+  # they are reported in the Faculty_Course_Gaps export sheet instead.
   hard_rules <- c("coverage", "end_by_20", "department_room",
                   "room_overlap",
                   "faculty_overlap", "section_overlap",
@@ -1221,7 +1264,95 @@ build_detailed_verification <- function(schedule, data, verification) {
   }
   blocks[[length(blocks)+1L]] <- blank_row()
 
+  # ── 19. faculty_course_qualification ───────────────────────────────────────
+  n <- viol_count("faculty_course_qualification")
+  blocks[[length(blocks)+1L]] <- header_row(
+    "faculty_course_qualification  (assigned faculty must be listed in FacultyCourse for that course)", n)
+  if (n == 0L) { blocks[[length(blocks)+1L]] <- ok_row() } else {
+    blocks[[length(blocks)+1L]] <- row7(
+      "Course","Faculty","Meetings","Listed Faculty for Course","Source","Root Cause")
+    fc_pairs2 <- if (!is.null(data$raw_data$faculty_course))
+      paste(data$raw_data$faculty_course$Course,
+            data$raw_data$faculty_course$Faculty, sep = "|") else character(0)
+    if (all(c("course_num","faculty_num") %in% names(data$offerings))) {
+      off_course2 <- setNames(data$offerings$course_num, data$offerings$offering_id)
+      off_fac2    <- setNames(data$offerings$faculty_num, data$offerings$offering_id)
+      pk <- paste(off_course2[as.character(schedule$offering_id)],
+                  off_fac2[as.character(schedule$offering_id)], sep = "|")
+      bad_mask <- !is.na(pk) & !(pk %in% fc_pairs2)
+      if (any(bad_mask)) {
+        agg <- table(pk[bad_mask])
+        for (key in names(agg)) {
+          cn <- as.integer(sub("\\|.*$", "", key))
+          fn <- as.integer(sub("^.*\\|", "", key))
+          listed <- if (!is.null(data$raw_data$faculty_course))
+            paste(sort(unique(data$raw_data$faculty_course$Faculty[
+              data$raw_data$faculty_course$Course == cn])), collapse = ", ")
+          else "(FacultyCourse unavailable)"
+          blocks[[length(blocks)+1L]] <- row7(
+            sprintf("C%04d", cn), sprintf("FAC%03d", fn), as.character(agg[[key]]),
+            if (nzchar(listed)) listed else "(none — course missing from FacultyCourse)",
+            "Scheduling.xlsx",
+            if (nzchar(listed)) "Faculty not listed for course (fix FacultyCourse data)"
+            else "No FacultyCourse entry for course; assigned from department eligibility pool")
+        }
+      }
+    }
+  }
+  blocks[[length(blocks)+1L]] <- blank_row()
+
   do.call(rbind, blocks)
+}
+
+# ── Faculty-course gap reporting ─────────────────────────────────────────────
+# One sheet shared by every export path.  It lists (a) schedule rows whose
+# assigned faculty is not qualified for the course per FacultyCourse, and
+# (b) courses that had no FacultyCourse entry at all and were assigned from
+# the department eligibility pool by 01_data_loader.R.  Empty sheet means the
+# assignment fully respects FacultyCourse.
+build_faculty_course_gaps_sheet <- function(schedule, data) {
+  empty <- data.frame(Course = character(), Faculty = character(),
+                      Meetings = integer(), Reason = character())
+  out <- empty
+  fc_raw <- if (!is.null(data$raw_data) && !is.null(data$raw_data$faculty_course))
+    data$raw_data$faculty_course else NULL
+  if (!is.null(fc_raw) && nrow(schedule) > 0L &&
+      all(c("course_num", "faculty_num") %in% names(data$offerings))) {
+    off_course <- data$offerings$course_num[match(schedule$offering_id,
+                                                  data$offerings$offering_id)]
+    off_facnum <- data$offerings$faculty_num[match(schedule$offering_id,
+                                                   data$offerings$offering_id)]
+    fc_pairs  <- paste(fc_raw$Course, fc_raw$Faculty, sep = "|")
+    pair_keys <- paste(off_course, off_facnum, sep = "|")
+    bad <- !is.na(pair_keys) & !(pair_keys %in% fc_pairs)
+    if (any(bad)) {
+      tab <- table(pair_keys[bad])
+      keys <- names(tab)
+      cs <- as.integer(sub("\\|.*$", "", keys))
+      fs <- as.integer(sub("^.*\\|", "", keys))
+      out <- rbind(out, data.frame(
+        Course   = as.character(cs),
+        Faculty = sprintf("FAC%03d", fs),
+        Meetings = as.integer(tab),
+        Reason = "Faculty not listed for this course in FacultyCourse (source data gap)",
+        stringsAsFactors = FALSE))
+    }
+  }
+  gaps <- if (!is.null(data$faculty_assignment_gaps)) data$faculty_assignment_gaps else NULL
+  if (!is.null(gaps) && nrow(gaps)) {
+    out <- rbind(out, data.frame(
+      Course   = as.character(gaps$course_num),
+      Faculty  = paste0("Pool: FAC", gsub(", *", ", FAC", gaps$assigned_faculty)),
+      Meetings = as.integer(gaps$offerings),
+      Reason   = gaps$reason,
+      stringsAsFactors = FALSE))
+  }
+  if (nrow(out) == 0L) {
+    out <- data.frame(Course = "n/a", Faculty = "n/a", Meetings = 0L,
+                      Reason = "No faculty-course qualification gaps: every assigned faculty is listed in FacultyCourse.",
+                      stringsAsFactors = FALSE)
+  }
+  out
 }
 
 export_r_algorithm_result <- function(result, data, output_file, algorithm) {
@@ -1249,8 +1380,20 @@ export_r_algorithm_result <- function(result, data, output_file, algorithm) {
                   "section_straight_hours", "faculty_straight_hours",
                   "merged_class_coherence", "merged_class_capacity",
                   "split_meetings_different_days")
+  # faculty_course_qualification is intentionally NOT a hard gate here: it is
+  # a source-data condition (faculty fixed per offering at load time) that
+  # rescheduling cannot repair.  It is reported below and in the
+  # Faculty_Course_Gaps sheet so it can never silently read as "0 violations".
   hard_viols   <- sum(verification$violations[verification$rule %in% hard_rules])
+  fc_qual_n    <- if ("faculty_course_qualification" %in% verification$rule)
+    verification$violations[verification$rule == "faculty_course_qualification"] else 0L
   total_viols  <- sum(verification$violations)
+
+  if (missing != 0L || hard_viols != 0L || fc_qual_n != 0L) {
+    message(sprintf(
+      "  [%s export] WARNING: exported schedule has missing=%d, hard violations=%d, faculty-course qualification violations=%d — inspect Unscheduled, Constraint_Verification and Faculty_Course_Gaps sheets.",
+      algorithm, missing, hard_viols, fc_qual_n))
+  }
 
   metrics <- data.frame(
     Metric = c(
@@ -1260,7 +1403,9 @@ export_r_algorithm_result <- function(result, data, output_file, algorithm) {
       "Total Scheduled Meetings",
       "Total Unscheduled Meetings",
       "Hard Constraint Violations",
-      "Total Constraint Violations"
+      "Faculty-Course Qualification Violations",
+      "Total Constraint Violations",
+      "Fitness Score Scope"
     ),
     Value = c(
       paste0(algorithm, " integrated decoder (construct + repair inside search loop)"),
@@ -1269,7 +1414,11 @@ export_r_algorithm_result <- function(result, data, output_file, algorithm) {
       nrow(schedule),
       missing,
       hard_viols,
-      total_viols
+      fc_qual_n,
+      total_viols,
+      if (isTRUE(result$repair_used))
+        "Metaheuristic search score; final schedule placements were completed by constraint-first repair (score does not re-measure the exported schedule)"
+      else "Metaheuristic search score of the exported schedule"
     ),
     stringsAsFactors = FALSE
   )
@@ -1288,6 +1437,7 @@ export_r_algorithm_result <- function(result, data, output_file, algorithm) {
     Schedule                       = schedule,
     Constraint_Verification        = verification,
     Constraint_Verification_Detail = detail_cv,
+    Faculty_Course_Gaps            = build_faculty_course_gaps_sheet(schedule, data),
     Unscheduled                    = data.frame(unscheduled_meetings = missing),
     Coverage                       = data.frame(
       Status   = c("Scheduled", "Unscheduled"),
@@ -1298,9 +1448,9 @@ export_r_algorithm_result <- function(result, data, output_file, algorithm) {
 
   writexl::write_xlsx(sheets, output_file)
   cat(sprintf(
-    "%s: time=%.1fs  fitness=%.2f  scheduled=%d/%d  hard_violations=%d  total_violations=%d\n",
+    "%s: time=%.1fs  fitness=%.2f  scheduled=%d/%d  hard_violations=%d  faculty_course_violations=%d  total_violations=%d\n",
     algorithm, result$time_sec, result$fitness,
-    nrow(schedule), n_expected, hard_viols, total_viols
+    nrow(schedule), n_expected, hard_viols, fc_qual_n, total_viols
   ))
   invisible(verification)
 }
@@ -1343,7 +1493,15 @@ export_r_algorithm_result_with_repair <- function(result, data, output_file, alg
     schedule_source <- "Constraint-first repair (metaheuristic result was incomplete)"
   }
 
+  # faculty_course_qualification is excluded from hard_rules above on purpose:
+  # it reflects missing FacultyCourse rows in the source workbook and cannot be
+  # repaired by rescheduling.  It is still reported so exports stay honest.
   hard_viols <- sum(verification$violations[verification$rule %in% hard_rules])
+  fc_qual_n  <- if ("faculty_course_qualification" %in% verification$rule)
+    verification$violations[verification$rule == "faculty_course_qualification"] else 0L
+  if (fc_qual_n != 0L)
+    message(sprintf("  [%s export] %d faculty-course qualification violation(s) remain — source data gap; see Faculty_Course_Gaps sheet.",
+                    algorithm, fc_qual_n))
 
   metrics <- data.frame(
     Metric = c(
@@ -1354,7 +1512,9 @@ export_r_algorithm_result_with_repair <- function(result, data, output_file, alg
       paste0("Final ", algorithm, " Fitness / Energy Score"),
       "Total Scheduled Meetings",
       "Total Unscheduled Meetings",
-      "Hard Constraint Violations"
+      "Hard Constraint Violations",
+      "Faculty-Course Qualification Violations",
+      "Fitness Score Scope"
     ),
     Value = c(
       schedule_source,
@@ -1364,7 +1524,11 @@ export_r_algorithm_result_with_repair <- function(result, data, output_file, alg
       result$fitness,
       nrow(schedule),
       missing,
-      hard_viols
+      hard_viols,
+      fc_qual_n,
+      if (repair_time_sec > 0 || isTRUE(result$repair_used))
+        "Metaheuristic search score; exported schedule was completed by constraint-first repair (score does not re-measure the exported schedule)"
+      else "Metaheuristic search score of the exported schedule"
     )
   )
 
@@ -1382,6 +1546,7 @@ export_r_algorithm_result_with_repair <- function(result, data, output_file, alg
     Schedule                       = schedule,
     Constraint_Verification        = verification,
     Constraint_Verification_Detail = detail_cv,
+    Faculty_Course_Gaps            = build_faculty_course_gaps_sheet(schedule, data),
     Unscheduled                    = data.frame(unscheduled_meetings = missing),
     Coverage                       = data.frame(
       Status   = c("Scheduled", "Unscheduled"),
@@ -1392,9 +1557,9 @@ export_r_algorithm_result_with_repair <- function(result, data, output_file, alg
 
   writexl::write_xlsx(sheets, output_file)
   cat(sprintf(
-    "%s (with repair): total_time=%.3fs  fitness=%.6f  scheduled=%d  unscheduled=%d  violations=%d\n",
+    "%s (with repair): total_time=%.3fs  fitness=%.6f  scheduled=%d  unscheduled=%d  violations=%d  faculty_course_violations=%d\n",
     algorithm, result$time_sec + repair_time_sec, result$fitness,
-    nrow(schedule), missing, sum(verification$violations)
+    nrow(schedule), missing, sum(verification$violations), fc_qual_n
   ))
   invisible(verification)
 }

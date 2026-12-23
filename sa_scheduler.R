@@ -10,6 +10,9 @@
 #   R_UPC_SA_T0_FACTOR      — initial temperature multiplier    (default: 2)
 #   R_UPC_SA_ALPHA          — cooling rate  0.0–1.0             (default: 0.985)
 #   R_UPC_SA_REHEAT         — steps between reheats             (default: 50)
+#   R_UPC_SA_NO_REPAIR      — "1" exports SA's raw best solution even when
+#                             incomplete/violating (default: repair fallback
+#                             so the deliverable workbook is always complete)
 #
 # PowerShell usage example:
 #   $env:R_UPC_SA_STEPS      = "300"
@@ -65,15 +68,31 @@ result <- run_SA(nodes, adjacency, data, params = list(
   # search and reports it honestly.  The early-exit fast-path in run_SA()
   # still fires when coverage is complete (zero missing meetings), which is
   # the correct stop condition: the algorithm succeeded on its own terms.
-  # A verification_fn that demands zero violations would stop SA only when
-  # all 18 constraints pass simultaneously, which is too strict and would
-  # cause SA to run to exhaustion on hard datasets, then fall back to repair
-  # — defeating the purpose of comparing the three algorithms fairly.
+  # A verification_fn demanding zero violations on every rule would stop SA
+  # only on perfect schedules, which is too strict and would cause SA to run
+  # to exhaustion on hard datasets.
 ))
 result$time_sec <- as.numeric((proc.time() - run_started)["elapsed"])
 dir.create("outputs", showWarnings = FALSE, recursive = TRUE)
-export_r_algorithm_result(
-  result, data,
-  file.path("outputs", "sa_schedule_formatted.xlsx"),
-  "SA"
-)
+
+# Export policy: the deliverable workbook must be complete and zero-hard-
+# violation, matching the client's stated objective.  When SA's own result
+# is incomplete or violates hard rules, the same constraint-first repair
+# fallback used elsewhere rebuilds the schedule and the workbook records
+# both the SA search metrics and the repair source.  Set
+# R_UPC_SA_NO_REPAIR=1 to export SA's raw best-scoring solution instead
+# (e.g., for algorithm-comparison runs where repair must not mask SA's
+# own result quality).
+if (identical(Sys.getenv("R_UPC_SA_NO_REPAIR", unset = ""), "1")) {
+  export_r_algorithm_result(
+    result, data,
+    file.path("outputs", "sa_schedule_formatted.xlsx"),
+    "SA"
+  )
+} else {
+  export_r_algorithm_result_with_repair(
+    result, data,
+    file.path("outputs", "sa_schedule_formatted.xlsx"),
+    "SA"
+  )
+}

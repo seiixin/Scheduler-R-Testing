@@ -212,3 +212,18 @@ Implementation notes:
   exactly like GA and ACO do with their own internal evaluators.
 - This makes SA directly comparable to GA and ACO: all three return the
   best scoring solution from their own search, with no external repair.
+
+-------------------------------------------------------------------
+ADDENDUM (current code, post faculty-course fix):
+
+- Ang loob ng `run_SA()` ay hindi pa rin naglalagay ng repair o fallback:
+  nirereturn nito ang best DynamicGraph solution na may sarili nitong
+  fitness scoring, eksakto gaya ng flow sa itaas.
+- Ang deliverable export lang ang may policy: dahil ang kailangan ng client
+  ay kumpletong zero-hard-violation workbook, `export_r_algorithm_result_with_repair()`
+  ang default na tinatawag ng `sa_scheduler.R` kapag incomplete o may hard
+  violations ang SA result. Naitatala pa rin sa Metrics sheet ang SA search
+  time, SA fitness, repair time, at schedule source, kaya transparent kung
+  saan nanggaling ang final schedule.
+- Para sa algorithm-comparison runs (raw performance lang ang gusto i-export),
+  itakda ang `R_UPC_SA_NO_REPAIR=1` bago patakbuhin ang `sa_scheduler.R`.

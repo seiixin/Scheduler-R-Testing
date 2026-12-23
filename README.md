@@ -6,9 +6,9 @@ Ito ang quick guide para sa client, panel, o student demonstrator. Ang system ay
 
 | Algorithm | Script | Output file | Sheets |
 | --- | --- | --- | --- |
-| GA | `ga_scheduler.R` | `outputs/ga_schedule_formatted.xlsx` | `Schedule`, `Constraint_Verification`, `Coverage`, `Unscheduled`, `GA_Metrics` |
-| ACO | `aco_scheduler.R` | `outputs/aco_schedule_formatted.xlsx` | `Schedule`, `Constraint_Verification`, `Coverage`, `Unscheduled`, `ACO_Metrics` |
-| SA | `sa_scheduler.R` | `outputs/sa_schedule_formatted.xlsx` | `Schedule`, `Constraint_Verification`, `Coverage`, `Unscheduled`, `SA_Metrics` |
+| GA | `ga_scheduler.R` | `outputs/ga_schedule_formatted.xlsx` | `Schedule`, `Constraint_Verification`, `Constraint_Verification_Detail`, `Faculty_Course_Gaps`, `Coverage`, `Unscheduled`, `GA_Metrics` |
+| ACO | `aco_scheduler.R` | `outputs/aco_schedule_formatted.xlsx` | `Schedule`, `Constraint_Verification`, `Constraint_Verification_Detail`, `Faculty_Course_Gaps`, `Coverage`, `Unscheduled`, `ACO_Metrics` |
+| SA | `sa_scheduler.R` | `outputs/sa_schedule_formatted.xlsx` | `Schedule`, `Constraint_Verification`, `Constraint_Verification_Detail`, `Faculty_Course_Gaps`, `Coverage`, `Unscheduled`, `SA_Metrics` |
 | Comparison | `08_main_execution.R` | `outputs/run_log_*.txt`, `trials_summary_*.csv`, plots | — |
 
 ---
@@ -235,7 +235,7 @@ Ang current production source ay `files/Scheduling.xlsx`. Bago magpalit ng input
 
 ---
 
-## 11 hard constraints na ipapakita sa panel
+## Hard constraints na ipapakita sa panel
 
 1. 100% meeting coverage
 2. Walang class na lalampas ng 8:00 PM
@@ -248,6 +248,9 @@ Ang current production source ay `files/Scheduling.xlsx`. Bago magpalit ng input
 9. May section lunch break mula 10 AM–1 PM
 10. Sinusunod ang faculty availability
 11. Sinusunod ang faculty workload limit
+12. Faculty-course qualification: ang nakatalagang propesor ay naka-lista sa `FacultyCourse` para sa kurso. Kapag may kurso na walang `FacultyCourse` entry sa workbook (hal. mga bagong course), maglalabas ang system ng `Faculty_Course_Gaps` sheet na naglilista ng mga substitute assignment mula sa department eligibility pool — hindi ito tinatago bilang "0 violations". Kapag dinagdagan ang mga kulang na `FacultyCourse` rows, magiging zero agad ang rule na ito sa susunod na run.
+
+**Na-update na ang production workbook:** Naidagdag na sa `files/Scheduling.xlsx` ang 93 `FacultyCourse` qualification rows para sa courses 206, 208–214, mula sa department eligibility pools na ginamit ng loader. Sa kasalukuyang GA, ACO, at SA deliverables, zero na ang `faculty_course_qualification` violations; mananatili lamang ang no-gap sentinel sa `Faculty_Course_Gaps` sheet.
 
 ---
 

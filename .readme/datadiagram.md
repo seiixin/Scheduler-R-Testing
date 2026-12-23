@@ -84,17 +84,20 @@
    ├── Rule 8: Faculty lunch break (10 AM - 1 PM)                ──► Violations: 0
    ├── Rule 9: Section lunch break (10 AM - 1 PM)                ──► Violations: 0
    ├── Rule 10: Max straight hours <= 4h                         ──► Violations: 0
-   └── Rule 11: Faculty availability & workload limits           ──► Violations: 0
+   ├── Rule 11: Faculty availability & workload limits           ──► Violations: 0 (excluded from repair gating)
+   └── Rule 12: Faculty-course qualification (FacultyCourse)     ──► Violations: data-gap count only (reported)
             │
             │  format_final_verified_schedule.R & writexl
             ▼
  [ 7. PRODUCTION EXCEL WORKBOOK ]
    outputs/*_schedule_formatted.xlsx
    ├── Tab 1: [Schedule]              (day, time_formatted "07:00 AM - 10:00 AM", course, sec, room, fac)
-   ├── Tab 2: [Constraint_Verification] (Audited breakdown showing 0 violations across all 11 rules)
-   ├── Tab 3: [Coverage]              (offering_id, required_meetings, scheduled_meetings, missing=0)
-   ├── Tab 4: [Unscheduled]           (0 rows / completely empty)
-   └── Tab 5: [<ALGO>_Metrics]        (computation_time_seconds, final_fitness_score)
+   ├── Tab 2: [Constraint_Verification] (Audited breakdown: 0 hard-rule violations; faculty_course_qualification reports data gaps)
+   ├── Tab 3: [Constraint_Verification_Detail] (row-level violation sources)
+   ├── Tab 4: [Faculty_Course_Gaps]   (courses without FacultyCourse entries + substitute assignments)
+   ├── Tab 5: [Coverage]              (offering_id, required_meetings, scheduled_meetings, missing=0)
+   ├── Tab 6: [Unscheduled]           (0 rows / completely empty)
+   └── Tab 7: [<ALGO>_Metrics]        (runtime, fitness, schedule source, faculty-course violations)
 ========================================================================================================================
 ```
 
@@ -160,7 +163,7 @@ flowchart TD
     %% Quality Gate
     subgraph S6["6. Verification & Quality Gate (r_scheduler_export_helpers.R)"]
         direction TB
-        VAL{"validate_r_schedule()\n11 Hard Constraints"}
+        VAL{"validate_r_schedule()\nHard Constraint Audit (19 rules)"}
         REP["build_verified_r_schedule()\nAuto-Repair Loop"]
         PASS["100% Covered\nZero (0) Violations"]
         VAL -->|Violations > 0| REP
@@ -174,10 +177,12 @@ flowchart TD
     subgraph S7["7. Final Formatted Excel Output (outputs/*_formatted.xlsx)"]
         direction TB
         OUT_SCHED["Sheet 1: Schedule\n(12-hour AM/PM: 07:00 AM - 10:00 AM)"]
-        OUT_VERIF["Sheet 2: Constraint_Verification\n(Audit table: 0 violations across 11 rules)"]
-        OUT_COV["Sheet 3: Coverage\n(100% Scheduled, 0 Missing)"]
-        OUT_UNSCH["Sheet 4: Unscheduled\n(Empty / 0 rows)"]
-        OUT_MET["Sheet 5: <ALGO>_Metrics\n(Runtime in seconds & Final score)"]
+        OUT_VERIF["Sheet 2: Constraint_Verification\n(0 hard-rule violations;\nfaculty_course_qualification reports data gaps)"]
+        OUT_DET["Sheet 3: Constraint_Verification_Detail\n(row-level violation sources)"]
+        OUT_GAPS["Sheet 4: Faculty_Course_Gaps\n(courses missing FacultyCourse entries)"]
+        OUT_COV["Sheet 5: Coverage\n(100% Scheduled, 0 Missing)"]
+        OUT_UNSCH["Sheet 6: Unscheduled\n(Empty / 0 rows)"]
+        OUT_MET["Sheet 7: <ALGO>_Metrics\n(Runtime, fitness, source, faculty-course violations)"]
     end
 
     PASS -->|format_final_verified_schedule.R| S7
@@ -196,7 +201,7 @@ flowchart TD
 | **5. State Tracking** | `nodes` + `adjacency` | `03_dynamic_node_selection.R` (`DynamicGraph`) | Reference Class instance | `active_mask` (logical vector), `selected_ids` (integer vector), `offerings_coverage` |
 | **6. Scoring** | `selected_nodes_df` | `04_fitness_calculation.R` (`calculate_fitness`) | List: `F`, `sum_vertex_weights`, `schedule_penalty`, `coverage_penalty` | Fitness $F = \sum \text{Weights} - \sum \text{Penalties}$ |
 | **7. Optimization** | Graph + Fitness | `ga_scheduler.R` / `aco_scheduler.R` / `sa_scheduler.R` | Raw solved schedule | `result$schedule`, `result$fitness`, `result$time_sec` |
-| **8. Audit Gate** | Raw schedule + `data` | `r_scheduler_export_helpers.R` (`validate_r_schedule`) | `verification` dataframe | Checklist of 11 hard rules (must be all 0 violations) |
+| **8. Audit Gate** | Raw schedule + `data` | `r_scheduler_export_helpers.R` (`validate_r_schedule`) | `verification` dataframe | Checklist of all hard rules (hard rules must be 0; faculty_course_qualification reports source-data gaps) |
 | **9. Post-Formatting** | 24-hr integer hours (7 to 20) | `format_final_verified_schedule.R` | Final Excel Workbook | `time_formatted` (`"07:00 AM - 10:00 AM"`), day-sorted rows |
 
 ---

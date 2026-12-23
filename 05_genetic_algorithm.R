@@ -75,6 +75,9 @@ initialize_population <- function(pop_size, task_index, nodes) {
 # ── Evaluation ────────────────────────────────────────────────────────────────
 
 # Hard rules used for per-chromosome repair decision.
+# faculty_course_qualification is deliberately absent: faculty is fixed per
+# offering at load time, so repair-by-rescheduling cannot fix qualification
+# gaps — they are reported via the Faculty_Course_Gaps export sheet instead.
 .GA_HARD_RULES <- c("coverage", "end_by_20", "department_room",
                     "room_overlap", "faculty_overlap", "section_overlap",
                     "faculty_lunch", "section_lunch",
@@ -84,6 +87,8 @@ initialize_population <- function(pop_size, task_index, nodes) {
 
 # Score a schedule data frame without a DynamicGraph — used after repair.
 # Builds a lightweight DG stub so calculate_fitness can do its work.
+# attach_matched_node_ids() lives in r_scheduler_export_helpers.R so the GA
+# and ACO engines share one implementation.
 fitness_from_schedule_df <- function(fmt_sched, data, nodes, adjacency) {
   # Rebuild DG by matching repaired schedule rows back to node_ids.
   # We match on (offering_id, meeting_idx, day, hour_start, room_id).
@@ -136,7 +141,16 @@ evaluate_chromosome <- function(chromosome, task_index, nodes, adjacency, data) 
       fmt_rep <- tryCatch(format_schedule_for_export(repaired, data),
                           error = function(e) repaired)
       res <- fitness_from_schedule_df(fmt_rep, data, nodes, adjacency)
-      return(list(fitness = res$F, dg = res$dg, fit = res$fit))
+      # Keep the FULL repaired raw schedule (plus matched node_id column) as
+      # this chromosome's schedule payload; the node-matched DG subset may
+      # miss placements that are legal but not among the sampled candidate
+      # nodes, which previously emptied result$schedule on export.
+      repaired_out <- attach_matched_node_ids(
+        tryCatch(format_schedule_for_export(repaired, data),
+                 error = function(e) repaired), nodes)
+      attr(repaired_out, "repaired") <- TRUE
+      return(list(fitness = res$F, dg = res$dg, fit = res$fit,
+                  schedule_df = repaired_out))
     }
   }
 
@@ -144,7 +158,7 @@ evaluate_chromosome <- function(chromosome, task_index, nodes, adjacency, data) 
   # Per flow doc: "Score the helper-built schedule. Fitness uses that same
   # schedule, including coverage, constraints, and preference satisfaction."
   fit <- calculate_fitness(dg, data)
-  list(fitness = fit$F, dg = dg, fit = fit)
+  list(fitness = fit$F, dg = dg, fit = fit, schedule_df = sched_df)
 }
 
 evaluate_population <- function(population, task_index, nodes, adjacency, data,
@@ -152,18 +166,20 @@ evaluate_population <- function(population, task_index, nodes, adjacency, data,
   n         <- length(population)
   fitnesses <- numeric(n)
   dg_list   <- vector("list", n)
+  sched_list <- vector("list", n)
 
   for (i in seq_len(n)) {
     res         <- evaluate_chromosome(population[[i]], task_index, nodes, adjacency, data)
     fitnesses[i] <- res$fitness
     dg_list[[i]] <- res$dg
+    sched_list[[i]] <- if (!is.null(res$schedule_df)) res$schedule_df else NULL
     if (verbose && (i %% max(1L, n %/% 5L) == 0L || i == n)) {
       cat(sprintf("  %seval %d/%d done (best so far: %.2f)\n",
                   label, i, n, max(fitnesses[seq_len(i)])))
       utils::flush.console()
     }
   }
-  list(fitnesses = fitnesses, dg_list = dg_list)
+  list(fitnesses = fitnesses, dg_list = dg_list, sched_list = sched_list)
 }
 
 # ── Genetic operators ─────────────────────────────────────────────────────────
@@ -256,11 +272,13 @@ ga_core <- function(nodes, adjacency, data, params = list()) {
                                    verbose = verbose, label = "init ")
   fitnesses <- eval_res$fitnesses
   dg_list   <- eval_res$dg_list
+  sched_list <- eval_res$sched_list
 
   best_idx   <- which.max(fitnesses)
   best_F     <- fitnesses[best_idx]
   best_chrom <- population[[best_idx]]
   best_dg    <- dg_list[[best_idx]]
+  best_sched <- sched_list[[best_idx]]
 
   convergence_history    <- numeric(generations)
   per_generation_stats   <- vector("list", generations)
@@ -305,6 +323,7 @@ ga_core <- function(nodes, adjacency, data, params = list()) {
                                      verbose = verbose, label = sprintf("G%03d ", gen))
     fitnesses <- eval_res$fitnesses
     dg_list   <- eval_res$dg_list
+    sched_list <- eval_res$sched_list
 
     cur_best_idx <- which.max(fitnesses)
     cur_best_F   <- fitnesses[cur_best_idx]
@@ -312,6 +331,7 @@ ga_core <- function(nodes, adjacency, data, params = list()) {
       best_F     <- cur_best_F
       best_chrom <- population[[cur_best_idx]]
       best_dg    <- dg_list[[cur_best_idx]]
+      best_sched <- sched_list[[cur_best_idx]]
     }
 
     convergence_history[gen] <- best_F
@@ -332,6 +352,8 @@ ga_core <- function(nodes, adjacency, data, params = list()) {
     best_F                = best_F,
     best_chromosome       = best_chrom,
     best_dg               = best_dg,
+    best_schedule         = best_sched,
+    repair_used           = isTRUE(attr(best_sched, "repaired")),
     convergence_history   = convergence_history,
     per_generation_stats  = do.call(rbind, per_generation_stats),
     params_used           = params
@@ -347,12 +369,18 @@ run_GA <- function(nodes, adjacency, data, params = list()) {
     algorithm            = "GA",
     fitness              = result$best_F,
     time_sec             = elapsed,
-    # schedule is the expanded data frame from the best DynamicGraph —
-    # exactly what the flow doc means by "the helper-built schedule"
-    schedule             = result$best_dg$get_expanded_selected_nodes(),
+    # schedule is the best chromosome's schedule payload — the helper-built
+    # (and, when triggered, fully repaired) schedule data frame, not a
+    # node-matched DG subset that can drop legal-but-unsampled placements.
+    schedule             = {
+      s <- result$best_schedule
+      if (!is.null(s) && nrow(s) > 0L) s else
+        result$best_dg$get_expanded_selected_nodes()
+    },
     history              = result$convergence_history,
     per_generation_stats = result$per_generation_stats,
     best_chromosome      = result$best_chromosome,
+    repair_used          = isTRUE(result$repair_used),
     params_used          = result$params_used
   )
 }

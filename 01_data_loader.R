@@ -574,14 +574,62 @@ build_workbook_tupc_data <- function(workbook, omitted_workbook, load_comments_w
   # Assign qualified instructors while balancing weekly hours.  FacultyCourse
   # is authoritative eligibility; FacultySection is used as a tie-breaker,
   # not an exclusion, because the revised omissions may extend a load.
+  #
+  # Data-gap guard: courses required by SectionCourse but absent from
+  # FacultyCourse used to fall back to the FULL faculty pool, which produced
+  # schedules where faculty taught courses outside their qualification list
+  # (client-reported defect).  For those courses the fallback pool is now
+  # narrowed to faculty whose eligibility (educ/eng) matches the dominant
+  # eligibility of faculty already teaching that department's courses,
+  # preferring faculty who already teach inside the same department.  Such
+  # offerings are flagged faculty_assignment_gap = TRUE and are surfaced in
+  # the export (Faculty_Course_Gaps sheet) so the data gap stays visible
+  # instead of silently passing validation.
+  if (!"eligibility" %in% names(faculty)) faculty$eligibility <- NA_character_
+  course_dept <- setNames(courses$Dept, courses$Course)
+  fac_elig <- setNames(as.character(faculty$eligibility), faculty$Faculty)
+  fac_elig[is.na(fac_elig)] <- ""
+  fc_dept <- faculty_course %>%
+    dplyr::inner_join(dplyr::distinct(courses, Course, Dept), by = "Course")
+  dept_ids <- sort(unique(as.integer(courses$Dept)))
+  dept_modal_elig <- setNames(rep("", length(dept_ids)), as.character(dept_ids))
+  elig_pairs <- paste(fc_dept$Dept, fac_elig[as.character(fc_dept$Faculty)], sep = "|")
+  elig_pairs <- elig_pairs[!endsWith(elig_pairs, "|")]
+  if (length(elig_pairs)) {
+    tab <- table(elig_pairs)
+    for (d in dept_ids) {
+      keys <- names(tab)[startsWith(names(tab), paste0(d, "|"))]
+      if (length(keys))
+        dept_modal_elig[[as.character(d)]] <- sub("^[^|]+\\|", "", keys[which.max(tab[keys])])
+    }
+  }
+  dept_faculty <- split(fc_dept$Faculty, fc_dept$Dept)
   running_load <- setNames(rep(0L, nrow(faculty)), faculty$Faculty)
   pick_faculty <- function(course, section, hours) {
     eligible <- faculty_course$Faculty[faculty_course$Course == course]
     eligible <- intersect(eligible, faculty$Faculty)
     eligible <- eligible[!is.na(eligible)]
-    if (!length(eligible)) eligible <- faculty$Faculty
-    # FacultySection is historical context, not a hard qualification list.
-    # Restricting to it concentrated the revised workload on a few faculty.
+    gap <- FALSE
+    if (!length(eligible)) {
+      gap <- TRUE
+      dept <- course_dept[[as.character(course)]]
+      dept <- if (is.null(dept) || is.na(dept)) NA_integer_ else dept
+      elig_key <- dept_modal_elig[[as.character(dept)]]
+      elig_key <- if (is.null(elig_key) || is.na(elig_key)) "" else elig_key
+      pool <- faculty$Faculty[fac_elig[as.character(faculty$Faculty)] == elig_key & elig_key != ""]
+      dept_facs <- dept_faculty[[as.character(dept)]]
+      if (length(dept_facs)) {
+        in_dept <- intersect(pool, dept_facs)
+        if (length(in_dept)) pool <- in_dept
+      }
+      # FacultySection is historical context, not a hard qualification list.
+      # Restricting to it concentrated the revised workload on a few faculty.
+      if (!length(pool)) pool <- faculty$Faculty
+      eligible <- pool
+      message(sprintf(
+        "  [faculty-gap] course %s (dept %s) has no FacultyCourse entry; assigning from %s-eligible department pool",
+        course, dept, if (nzchar(elig_key)) elig_key else "unrestricted"))
+    }
     pool <- eligible
     caps <- faculty$max_workload[match(pool, faculty$Faculty)]
     under_cap <- pool[running_load[as.character(pool)] + hours <= caps]
@@ -590,16 +638,25 @@ build_workbook_tupc_data <- function(workbook, omitted_workbook, load_comments_w
     # to the least-loaded faculty from the full eligible set so that assigned[i]
     # is never NA (which would produce a "FACNA" faculty_id).
     if (!length(pool)) pool <- eligible
-    pool[which.min(running_load[as.character(pool)] / pmax(1, caps[match(pool, eligible)]))]
+    list(faculty = pool[which.min(running_load[as.character(pool)] / pmax(1, caps[match(pool, eligible)]))],
+         gap = gap)
   }
   pairs <- pairs %>% arrange(desc(HrsPerWeek), Course, Section)
   assigned <- integer(nrow(pairs))
-  for (i in seq_len(nrow(pairs))) { assigned[i] <- pick_faculty(pairs$Course[i], pairs$Section[i], pairs$HrsPerWeek[i]); running_load[as.character(assigned[i])] <- running_load[as.character(assigned[i])] + pairs$HrsPerWeek[i] }
+  gap_flags <- logical(nrow(pairs))
+  for (i in seq_len(nrow(pairs))) {
+    pick <- pick_faculty(pairs$Course[i], pairs$Section[i], pairs$HrsPerWeek[i])
+    assigned[i] <- pick$faculty
+    gap_flags[i] <- pick$gap
+    running_load[as.character(assigned[i])] <- running_load[as.character(assigned[i])] + pairs$HrsPerWeek[i]
+  }
   offerings <- pairs %>% mutate(
     offering_id = row_number(), course_num = Course, section_num = Section, faculty_num = assigned,
     faculty_id = paste0("FAC", str_pad(assigned, 3, pad = "0")),
+    faculty_assignment_gap = gap_flags,
     meeting_patterns = lapply(seq_len(n()), function(i) generate_meeting_patterns(total_units[i], is_lab[i])[[1]])
   ) %>% select(offering_id, course_code, course_num, section_id, section_num, faculty_id, faculty_num,
+               faculty_assignment_gap,
                total_units, is_lab, is_hard, room_type_required, requires_twice_weekly, Dept, meeting_patterns,
                student_count)
 
@@ -648,8 +705,36 @@ build_workbook_tupc_data <- function(workbook, omitted_workbook, load_comments_w
   n_groups <- length(unique(na.omit(offerings$merge_group_id)))
   message(sprintf("Merge groups created: %d (covers %d offerings, max merged capacity = %d students)",
                   n_groups, n_merged, MERGE_CAP_STUDENTS))
+
+  # ── Faculty-course data gap summary ────────────────────────────────────────
+  # Report (do not hide) offerings whose course had no FacultyCourse entry:
+  # these faculty assignments are department-eligibility-based substitutes,
+  # not qualifications, and remain visible in every export.
+  gap_idx <- which(offerings$faculty_assignment_gap %in% TRUE)
+  gap_offerings <- if (length(gap_idx)) offerings[gap_idx, , drop = FALSE] else offerings[0, , drop = FALSE]
+  faculty_assignment_gaps <- if (nrow(gap_offerings)) {
+    as.data.frame(gap_offerings %>% dplyr::group_by(course_num, Dept) %>%
+      dplyr::summarise(
+        offerings = dplyr::n(),
+        sections = paste(sort(unique(section_num)), collapse = ", "),
+        assigned_faculty = paste(sort(unique(faculty_num)), collapse = ", "),
+        reason = "No FacultyCourse entry in Scheduling.xlsx; assigned from department eligibility pool",
+        .groups = "drop"))
+  } else {
+    data.frame(course_num = integer(), Dept = integer(), offerings = integer(),
+               sections = character(), assigned_faculty = character(),
+               reason = character())
+  }
+  if (nrow(faculty_assignment_gaps)) {
+    message(sprintf(
+      "FacultyCourse data gaps: %d course(s) [%s] covering %d offering(s) were assigned from department eligibility pools — add the missing FacultyCourse rows to remove these substitute assignments.",
+      nrow(faculty_assignment_gaps),
+      paste(faculty_assignment_gaps$course_num, collapse = ", "),
+      nrow(gap_offerings)))
+  }
   list(time_slots = time_slots, blocked_slots = blocked_slots, courses = courses, sections = sections,
        faculty = faculty, rooms = rooms, offerings = offerings,
+       faculty_assignment_gaps = faculty_assignment_gaps,
        raw_data = list(section_course = section_course, omitted_section_course = omitted, section_info = section_info,
                        dept_room = dept_room, faculty_course = faculty_course, faculty_time = faculty_time,
                        faculty_load_comments = load_comments, section_mapping = sections %>% select(Section, section_id)))

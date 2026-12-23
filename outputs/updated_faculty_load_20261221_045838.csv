@@ -1,0 +1,85 @@
+"faculty_id","classification","FTE","teaching_hours","overtime","max_overtime","total_waiting_time","max_waiting_time"
+"FAC001","With Admin",3,15,12,20,1,47
+"FAC002","Full-Time",18,18,0,24,1,17
+"FAC003","With Admin",6,9,3,20,1,44
+"FAC004","With Admin",6,16,10,20,0,44
+"FAC005","With Admin",12,15,3,20,2,38
+"FAC006","With Admin",6,21,15,20,3,44
+"FAC007","With Admin",15,27,12,20,4,35
+"FAC008","Full-Time",18,30,12,24,5,17
+"FAC009","Full-Time",18,31,13,24,8,17
+"FAC010","With Admin",12,24,12,20,3,38
+"FAC011","Full-Time",18,42,24,24,10,17
+"FAC012","Full-Time",12,12,0,24,0,17
+"FAC013","Part-Time",0,12,12,35,2,NA
+"FAC014","Full-Time",18,21,3,24,2,17
+"FAC015","Full-Time",18,18,0,24,6,17
+"FAC016","Full-Time",18,26,8,24,5,17
+"FAC017","Full-Time",18,36,18,24,5,17
+"FAC018","With Admin",6,21,15,20,2,44
+"FAC019","Full-Time",18,33,15,24,7,17
+"FAC020","Full-Time",18,30,12,24,4,17
+"FAC021","Full-Time",18,27,9,24,4,17
+"FAC022","Full-Time",18,24,6,24,5,17
+"FAC023","Full-Time",18,24,6,24,5,17
+"FAC024","With Admin",6,9,3,20,0,44
+"FAC025","Full-Time",12,12,0,24,0,17
+"FAC026","Part-Time",0,30,30,35,7,NA
+"FAC027","Part-Time",0,30,30,35,9,NA
+"FAC028","Part-Time",0,30,30,35,6,NA
+"FAC029","Part-Time",0,30,30,35,6,NA
+"FAC030","Part-Time",0,30,30,35,8,NA
+"FAC031","Part-Time",0,30,30,35,5,NA
+"FAC032","Part-Time",0,15,15,35,0,NA
+"FAC033","Part-Time",0,15,15,35,1,NA
+"FAC034","Part-Time",0,21,21,35,4,NA
+"FAC035","Part-Time",0,18,18,35,1,NA
+"FAC036","Part-Time",0,18,18,35,0,NA
+"FAC037","Part-Time",0,12,12,35,0,NA
+"FAC038","Part-Time",0,12,12,35,0,NA
+"FAC039","Part-Time",0,9,9,35,0,NA
+"FAC040","Full-Time",18,28,10,24,3,17
+"FAC041","Full-Time",18,28,10,24,8,17
+"FAC042","With Admin",6,24,18,20,3,44
+"FAC043","Full-Time",18,38,20,24,9,17
+"FAC044","Full-Time",18,31,13,24,7,17
+"FAC045","With Admin",9,22,13,20,3,41
+"FAC046","Full-Time",18,29,11,24,5,17
+"FAC047","Full-Time",18,27,9,24,7,17
+"FAC048","With Admin",6,19,13,20,2,44
+"FAC049","Full-Time",18,29,11,24,8,17
+"FAC050","With Admin",6,12,6,20,0,44
+"FAC051","Full-Time",18,20,2,24,2,17
+"FAC052","Full-Time",18,23,5,24,4,17
+"FAC053","With Admin",6,15,9,20,4,44
+"FAC054","Part-Time",0,27,27,35,2,NA
+"FAC055","Part-Time",0,26,26,35,4,NA
+"FAC056","Part-Time",0,26,26,35,4,NA
+"FAC057","Part-Time",0,26,26,35,6,NA
+"FAC058","Part-Time",0,26,26,35,5,NA
+"FAC059","Part-Time",0,27,27,35,5,NA
+"FAC060","Part-Time",0,27,27,35,6,NA
+"FAC061","Part-Time",0,27,27,35,3,NA
+"FAC062","With Admin",3,9,6,20,0,47
+"FAC063","With Admin",6,12,6,20,0,44
+"FAC064","Full-Time",18,39,21,24,11,17
+"FAC065","Full-Time",18,39,21,24,10,17
+"FAC066","Full-Time",18,22,4,24,2,17
+"FAC067","Full-Time",18,20,2,24,1,17
+"FAC068","Part-Time",0,18,18,35,0,NA
+"FAC069","Part-Time",0,24,24,35,0,NA
+"FAC070","With Admin",3,15,12,20,1,47
+"FAC071","With Admin",6,18,12,20,1,44
+"FAC072","Full-Time",18,27,9,24,3,17
+"FAC073","Part-Time",0,24,24,35,3,NA
+"FAC074","With Admin",6,17,11,20,1,44
+"FAC075","Full-Time",18,26,8,24,5,17
+"FAC076","With Admin",6,16,10,20,1,44
+"FAC077","Full-Time",18,27,9,24,8,17
+"FAC078","Full-Time",18,26,8,24,4,17
+"FAC079","Full-Time",18,26,8,24,4,17
+"FAC080","Full-Time",18,26,8,24,6,17
+"FAC081","Full-Time",18,26,8,24,7,17
+"FAC082","Full-Time",18,26,8,24,6,17
+"FAC083","Part-Time",0,22,22,35,2,NA
+"FAC084","Part-Time",0,22,22,35,2,NA

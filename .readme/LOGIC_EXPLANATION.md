@@ -22,7 +22,7 @@ Ang buong proyekto ay binubuo ng mga sumusunod na 16 operational files sa root d
 12. `aco_scheduler.R` — **Executable CLI Runner para sa Ant Colony Optimization**
 13. `format_final_verified_schedule.R` — Excel formatting post-processor (12-hour AM/PM format)
 14. `ga_scheduler.R` — **Executable CLI Runner para sa Genetic Algorithm**
-15. `r_scheduler_export_helpers.R` — Shared 11-rule constraint validator at multi-sheet Excel exporter
+15. `r_scheduler_export_helpers.R` — Shared constraint validator (19-rule audit kabilang ang faculty-course qualification) at multi-sheet Excel exporter
 16. `sa_scheduler.R` — **Executable CLI Runner para sa Simulated Annealing**
 
 ---
@@ -42,7 +42,7 @@ flowchart TD
     F04 --> F07["07_simulated_annealing.R\n(SA Engine)"]
 
     %% Shared Export & Validator
-    F_HELP["r_scheduler_export_helpers.R\n(11 Constraints Validator & Excel Exporter)"]
+    F_HELP["r_scheduler_export_helpers.R\n(Constraint Validator & Excel Exporter)"]
 
     %% Standalone Schedulers (Runners)
     F01 & F02 & F03 & F04 & F05 & F_HELP --> GA_RUN["ga_scheduler.R\n(GA Standalone Runner)"]
@@ -122,7 +122,7 @@ flowchart TD
         I2 -->|May Violation > 0| J1["Trigger Safety Repair / Retry Loop\n(build_verified_r_schedule)"]
         J1 --> I1
         I2 -->|Lahat 0 Violations\n100% Complete| K1["export_r_algorithm_result()\nformat_final_verified_schedule.R"]
-        K1 --> L1["outputs/*_schedule_formatted.xlsx\n• Sheet 1: Schedule (12-hr AM/PM)\n• Sheet 2: Constraint_Verification (All 0)\n• Sheet 3: Coverage (100% Scheduled)\n• Sheet 4: Unscheduled (Empty)\n• Sheet 5: Metrics (Runtime & Score)"]
+        K1 --> L1["outputs/*_schedule_formatted.xlsx\n• Sheet 1: Schedule (12-hr AM/PM)\n• Sheet 2: Constraint_Verification (0 hard-rule violations)\n• Sheet 3: Constraint_Verification_Detail\n• Sheet 4: Faculty_Course_Gaps (data-gap report)\n• Sheet 5: Coverage (100% Scheduled)\n• Sheet 6: Unscheduled (Empty)\n• Sheet 7: Metrics (Runtime, Fitness, Source)"]
     end
 ```
 
@@ -184,6 +184,7 @@ flowchart TD
                                  ├── 3. Coverage (100% Complete)
                                  ├── 4. Unscheduled (0 Unassigned)
                                  └── 5. Metrics (Exact Runtime & Fitness Score)
+                                 └── (kasama rin: Constraint_Verification_Detail + Faculty_Course_Gaps sheets)
 ========================================================================================================
 ```
 
@@ -207,7 +208,7 @@ Napakahalagang maunawaan kung bakit may **dalawang file** para sa bawat metaheur
     2. Tinatawag ang `read_tupc_data()` mula sa `01_data_loader.R`.
     3. Tinatawag ang `build_candidate_nodes()` at `build_adjacency_matrix()` mula sa `02_graph_construction.R`.
     4. **Isinasagawa ang optimization sa pamamagitan ng pagtawag sa `run_GA()` mula sa `05_genetic_algorithm.R`**.
-    5. Ipinapasa ang best schedule sa `export_r_algorithm_result()` mula sa `r_scheduler_export_helpers.R` upang i-verify ang 11 hard constraints at isulat ang `outputs/ga_schedule_formatted.xlsx`.
+    5. Ipinapasa ang best schedule sa `export_r_algorithm_result()` mula sa `r_scheduler_export_helpers.R` upang i-verify ang hard constraint audit (19 rules) at isulat ang `outputs/ga_schedule_formatted.xlsx`.
 
 ---
 
@@ -438,7 +439,7 @@ Napakahalagang maunawaan kung bakit may **dalawang file** para sa bawat metaheur
   - Binabasa ang `$env:R_UPC_ACO_*` variables (ants, iterations, alpha, beta, q0, atbp.).
   - Nilo-load ang data at graph via `01` at `02`.
   - Tinatawag ang `run_ACO()` mula sa `06_ant_colony.R`.
-  - Ipinapasa ang resulta sa `export_r_algorithm_result()` mula sa `r_scheduler_export_helpers.R` upang i-verify ang 11 hard constraints at likhain ang `outputs/aco_schedule_formatted.xlsx`.
+  - Ipinapasa ang resulta sa `export_r_algorithm_result()` mula sa `r_scheduler_export_helpers.R` upang i-verify ang hard constraint audit (19 rules) at likhain ang `outputs/aco_schedule_formatted.xlsx`.
 * **Dependencies:** `01_data_loader.R`, `02_graph_construction.R`, `03_dynamic_node_selection.R`, `04_fitness_calculation.R`, `06_ant_colony.R`, `r_scheduler_export_helpers.R`.
 
 ---
@@ -459,7 +460,7 @@ Napakahalagang maunawaan kung bakit may **dalawang file** para sa bawat metaheur
   - Binabasa ang `$env:R_UPC_GA_*` variables (population, generations, crossover, mutation, elitism, seed).
   - Nilo-load ang data at graph via `01` at `02`.
   - Tinatawag ang `run_GA()` mula sa `05_genetic_algorithm.R`.
-  - Ipinapasa ang resulta sa `export_r_algorithm_result()` mula sa `r_scheduler_export_helpers.R` upang i-verify ang 11 hard constraints at likhain ang `outputs/ga_schedule_formatted.xlsx`.
+  - Ipinapasa ang resulta sa `export_r_algorithm_result()` mula sa `r_scheduler_export_helpers.R` upang i-verify ang hard constraint audit (19 rules) at likhain ang `outputs/ga_schedule_formatted.xlsx`.
 * **Dependencies:** `01_data_loader.R`, `02_graph_construction.R`, `03_dynamic_node_selection.R`, `04_fitness_calculation.R`, `05_genetic_algorithm.R`, `r_scheduler_export_helpers.R`.
 
 ---
@@ -467,7 +468,7 @@ Napakahalagang maunawaan kung bakit may **dalawang file** para sa bawat metaheur
 ### 15. `r_scheduler_export_helpers.R`
 * **Tungkulin:** **Shared Independent Validator at Multi-Sheet Excel Exporter**.
 * **Lohika:**
-  - `validate_r_schedule()`: Mahigpit at independyenteng sinusuri ang schedule laban sa **11 hard constraints**:
+  - `validate_r_schedule()`: Mahigpit at independyenteng sinusuri ang schedule laban sa **19-rule hard constraint audit**:
     1. 100% Meeting Coverage (walang kulang o labis).
     2. Cut-off time: Walang klase na lalampas ng 8:00 PM.
     3. Room capacity: Kasya ang lahat ng naka-enroll na estudyante.
@@ -479,10 +480,13 @@ Napakahalagang maunawaan kung bakit may **dalawang file** para sa bawat metaheur
     9. Section Lunch Break (may bakanteng 1 oras sa 10:00 AM–1:00 PM).
     10. Max Straight Hours ($\le 4$ continuous hours).
     11. Faculty availability at workload limits (FTE, overtime, waiting hours).
+    12. Faculty-course qualification: naka-lista sa `FacultyCourse` ang nakatalagang propesor para sa kurso; ang mga kursong walang `FacultyCourse` entry ay nirereport bilang data-gap violation sa `Faculty_Course_Gaps` sheet at hindi ina-auto-repair (fixed ang faculty sa offering level).
   - `construct_verified_r_schedule()` at `build_verified_r_schedule()`: Bitmask-based constraint satisfaction scheduler.
-  - `export_r_algorithm_result()`: Binu-buo ang 5-sheet workbook:
+  - `export_r_algorithm_result()`: Binu-buo ang multi-sheet workbook (Schedule, Constraint_Verification, Constraint_Verification_Detail, Faculty_Course_Gaps, Coverage, Unscheduled, <ALGO>_Metrics):
     - `Schedule`: Na-format na talaan ng klase.
-    - `Constraint_Verification`: Checklist ng lahat ng hard constraints (dapat 0 violations).
+    - `Constraint_Verification`: Checklist ng lahat ng hard constraints (dapat 0 violations; ang `faculty_course_qualification` ay maaaring nonzero kapag may kulang na `FacultyCourse` rows sa source data).
+    - `Constraint_Verification_Detail`: Row-level na pinagmulan ng bawat violation.
+    - `Faculty_Course_Gaps`: Kurso/faculty na may qualification gap (mga kursong walang `FacultyCourse` entry).
     - `Coverage`: Talaan ng bawat kurso at seksyon, required vs scheduled.
     - `Unscheduled`: Talaan ng anumang naiwang klase (dapat walang laman).
     - `<ALGO>_Metrics`: Runtime, fitness score, at iteration summary.
@@ -497,7 +501,7 @@ Napakahalagang maunawaan kung bakit may **dalawang file** para sa bawat metaheur
   - Binabasa ang `$env:R_UPC_SA_*` variables (cooling steps, iterations, cooling rate $\alpha$, reheat interval).
   - Nilo-load ang data at graph via `01` at `02`.
   - Tinatawag ang `run_SA()` mula sa `07_simulated_annealing.R`.
-  - Ipinapasa ang resulta sa `export_r_algorithm_result()` mula sa `r_scheduler_export_helpers.R` upang i-verify ang 11 hard constraints at likhain ang `outputs/sa_schedule_formatted.xlsx`.
+  - Ipinapasa ang resulta sa `r_scheduler_export_helpers.R`: default na ginagamit ang `export_r_algorithm_result_with_repair()` kapag incomplete o may hard violations ang resulta ng SA para kumpleto at zero-hard-violation ang deliverable workbook; itinatala pa rin ang SA search time, fitness, at repair source sa metrics. Itakda ang `R_UPC_SA_NO_REPAIR=1` para i-export ang mismong raw best solution ng SA (para sa algorithm-comparison runs).
 * **Dependencies:** `01_data_loader.R`, `02_graph_construction.R`, `03_dynamic_node_selection.R`, `04_fitness_calculation.R`, `07_simulated_annealing.R`, `r_scheduler_export_helpers.R`.
 
 ---

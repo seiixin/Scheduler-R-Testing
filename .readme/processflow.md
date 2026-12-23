@@ -62,7 +62,7 @@ flowchart TD
         R1 --> V1
 
         V2 -->|Lahat 0 Violations\n100% Complete| EXP1["export_r_algorithm_result()\n& format_final_verified_schedule.R"]
-        EXP1 --> FINAL["outputs/*_schedule_formatted.xlsx\n├── 1. Schedule (12-hour AM/PM Formatted)\n├── 2. Constraint_Verification (Audited 0 Violations)\n├── 3. Coverage (100% Complete)\n├── 4. Unscheduled (Empty / 0 Unassigned)\n└── 5. Metrics (Runtime & Final Fitness Score)"]
+        EXP1 --> FINAL["outputs/*_schedule_formatted.xlsx\n├── 1. Schedule (12-hour AM/PM Formatted)\n├── 2. Constraint_Verification (Audited 0 Violations)\n├── 3. Coverage (100% Complete)\n├── 4. Unscheduled (Empty / 0 Unassigned)\n├── 5. Constraint_Verification_Detail\n├── 6. Faculty_Course_Gaps (Data-Gap Report)\n└── 7. Metrics (Runtime & Final Fitness Score)"]
     end
 ```
 
@@ -134,10 +134,11 @@ flowchart TD
   ┌─────────────────────────────────┐
   │ 06. QUALITY GATE & AUDIT        │
   │ r_scheduler_export_helpers.R    │
-  │ • validate_r_schedule()         ├─► Independent 11-Rule Hard Constraint Audit
+  │ • validate_r_schedule()         ├─► Independent Hard Constraint Audit (19 rules)
   │                                 │   [ Coverage, Cut-off 8 PM, Capacity, Dept Match, Room Overlap,
   │                                 │     Faculty Overlap, Section Overlap, Faculty Lunch, Section Lunch,
-  │                                 │     Max 4 Straight Hours, Faculty Workload & Waiting Times ]
+  │                                 │     Max 4 Straight Hours, Faculty Workload & Waiting Times,
+  │                                 │     Faculty-Course Qualification (reported; data-gap aware) ]
   │                                 │
   │ • Validation Check              ├──► May Violation > 0? ──► [ Automatic Repair / Retry Loop ]
   │                                 │                                          │
@@ -196,7 +197,7 @@ sequenceDiagram
     AlgoEngine-->>Runner: Ibalik ang best solution (schedule & fitness)
 
     Runner->>Helper: export_r_algorithm_result(result, data)
-    Helper->>Helper: validate_r_schedule() (Audit sa 11 hard constraints)
+    Helper->>Helper: validate_r_schedule() (Audit sa 19-rule hard constraint set)
     alt May natitirang violation
         Helper->>Helper: build_verified_r_schedule() (Constraint-first repair loop)
     end
@@ -263,7 +264,7 @@ Pumipili ang user o script kung aling solver ang patatakbuhin:
 ---
 
 ### Yugto 6: Quality Gate at Independent Constraint Audit ([r_scheduler_export_helpers.R](file:///D:/DEVELOPMENT/Scheduling-System-R/r_scheduler_export_helpers.R))
-1. Bago i-save ang anumang schedule, sinusuri ito ng `validate_r_schedule()` laban sa **11 hard constraints**:
+1. Bago i-save ang anumang schedule, sinusuri ito ng `validate_r_schedule()` laban sa **hard constraint audit (19 rules)**:
    - 100% Meeting Coverage
    - Cut-off time $\le$ 8:00 PM
    - Sapat na room capacity
@@ -274,15 +275,19 @@ Pumipili ang user o script kung aling solver ang patatakbuhin:
    - May 1-hour Faculty lunch break (10:00 AM–1:00 PM)
    - May 1-hour Section lunch break (10:00 AM–1:00 PM)
    - Straight hours $\le 4$ continuous hours
+   - Straight hours $\le 4$ continuous hours
    - Sinusunod ang Faculty availability at workload limits
-2. **Auto-Repair / Retry Loop:** Kung may anumang violation na higit sa 0 o may kulang na klase, awtomatikong magti-trigger ang constraint-first repair (`build_verified_r_schedule()`) upang tiyaking 100% legal ang output bago i-save.
+   - Faculty-course qualification: ang nakatalagang propesor ay naka-lista sa `FacultyCourse` para sa kurso. Ang mga kurso na walang `FacultyCourse` entry (tinatalaga mula sa department eligibility pool ng loader) ay nirereport bilang qualification violation sa `Faculty_Course_Gaps` sheet, hindi ina-auto-repair dahil fixed ang faculty sa offering level.
+2. **Auto-Repair / Retry Loop:** Kung may anumang hard-rule violation na higit sa 0 o may kulang na klase, awtomatikong magti-trigger ang constraint-first repair (`build_verified_r_schedule()`). Ang mga data-gap rules (`faculty_course_qualification`, faculty availability, at workload) ay ini-exclude sa repair gating dahil hindi kayang ayusin ng rescheduling; iniuulat lamang sila para transparent.
 
 ---
 
 ### Yugto 7: Pinal na Pag-export at Pag-format ([format_final_verified_schedule.R](file:///D:/DEVELOPMENT/Scheduling-System-R/format_final_verified_schedule.R))
-1. Ang pinal na resulta ay isinusulat bilang five-sheet Excel workbook (`outputs/*_schedule_formatted.xlsx`):
+1. Ang pinal na resulta ay isinusulat bilang multi-sheet Excel workbook (`outputs/*_schedule_formatted.xlsx`):
    - **`Schedule`:** Na-format na talaan ng klase na may 12-hour AM/PM display (e.g., `07:00 AM - 10:00 AM`), nakaayos ayon sa araw (Lunes–Biyernes) at oras.
-   - **`Constraint_Verification`:** Audit checklist kung saan ang lahat ng 11 rules ay may markang **0 violations**.
+   - **`Constraint_Verification`:** Audit checklist ng lahat ng rules — dapat **0 violations** ang lahat ng hard rules; ang `faculty_course_qualification` ay maaaring lumabas na nonzero kapag may kulang na `FacultyCourse` rows sa source data.
+   - **`Constraint_Verification_Detail`:** Row-level na detalye ng mga violation kung saan nagmula.
+   - **`Faculty_Course_Gaps`:** Listahan ng mga kurso/faculty na may qualification gap (mga kurso na walang `FacultyCourse` entry at kanino natalaga mula sa department eligibility pool).
    - **`Coverage`:** Detalyadong talaan ng bawat kurso at seksyon (Scheduled vs Required meetings).
    - **`Unscheduled`:** Talaan ng anumang naiwang klase (dapat walang laman / 0 unassigned).
-   - **`<ALGO>_Metrics`:** Naglalaman ng aktuwal na computation time sa segundo at pinal na fitness score.
+   - **`<ALGO>_Metrics`:** Naglalaman ng computation time, fitness score, schedule source, at faculty-course qualification violation count.

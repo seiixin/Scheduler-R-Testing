@@ -149,6 +149,9 @@ deposit_tau <- function(tau, task_index, schedule_df, deposit) {
 }
 
 # Hard rules for per-ant repair decision.
+# faculty_course_qualification is deliberately absent: faculty is fixed per
+# offering at load time, so repair-by-rescheduling cannot fix qualification
+# gaps — they are reported via the Faculty_Course_Gaps export sheet instead.
 .ACO_HARD_RULES <- c("coverage", "end_by_20", "department_room",
                      "room_overlap", "faculty_overlap", "section_overlap",
                      "faculty_lunch", "section_lunch",
@@ -157,6 +160,8 @@ deposit_tau <- function(tau, task_index, schedule_df, deposit) {
                      "split_meetings_different_days")
 
 # Score a repaired schedule data frame — matches back to node_ids for pheromone.
+# sched_df payloads keep every repaired row; only unmatched rows lose their
+# node_id (NA), which the pheromone helpers skip safely.
 .aco_fitness_from_schedule <- function(fmt_sched, data, nodes, adjacency) {
   dg_rep   <- DynamicGraph$new(nodes, adjacency, data)
   if (nrow(fmt_sched) == 0L) return(list(F = -1e15, dg = dg_rep, sched_df = fmt_sched))
@@ -241,7 +246,7 @@ run_ACO <- function(nodes, adjacency, data, params = list()) {
         hard_viols <- sum(cv$violations[cv$rule %in% .ACO_HARD_RULES])
       }
 
-      # ── 3a. Repair if hard violations remain ──────────────────────────────
+      # ── 3a. Repair if hard violations remain ───────────────────────────────
       # Per the flow doc: "Helper retries/reconstructs using the next ranked
       # legal placements."  Only trigger when the decoder left hard violations.
       if (hard_viols > 0L) {
@@ -251,7 +256,14 @@ run_ACO <- function(nodes, adjacency, data, params = list()) {
                               error = function(e) repaired)
           rep_res  <- .aco_fitness_from_schedule(fmt_rep, data, nodes, adjacency)
           dg       <- rep_res$dg
-          sched_df <- rep_res$sched_df
+          # Keep the FULL repaired raw schedule as the ant's payload.  The old
+          # code returned rep_res$sched_df (the DG node-matched subset), which
+          # emptied result$schedule whenever repaired placements were legal
+          # but absent from the sampled candidate nodes.
+          sched_df <- tryCatch(format_schedule_for_export(repaired, data),
+                               error = function(e) repaired)
+          sched_df <- attach_matched_node_ids(sched_df, nodes)
+          attr(sched_df, "repaired") <- TRUE
           fitness  <- rep_res$F
         } else {
           fitness <- calculate_fitness(dg, data)$F
@@ -273,7 +285,9 @@ run_ACO <- function(nodes, adjacency, data, params = list()) {
           oid  <- as.integer(sched_df$offering_id[i])
           midx <- as.integer(sched_df$meeting_idx[i])
           tk   <- paste0(oid, "::", midx)
-          nid  <- as.character(as.integer(sched_df$node_id[i]))
+          nid_raw <- sched_df$node_id[i]
+          if (is.null(nid_raw) || is.na(nid_raw)) next
+          nid  <- as.character(as.integer(nid_raw))
           if (tk %in% names(tau) && nid %in% names(tau[[tk]]))
             tau[[tk]][nid] <- (1 - p$rho_local) * tau[[tk]][nid] +
                                p$rho_local * p$tau0
@@ -341,8 +355,9 @@ run_ACO <- function(nodes, adjacency, data, params = list()) {
                             data.frame(),   # empty if no valid schedule found
     history             = history_df,
     best_solution_nodes = if (!is.null(best_schedule))
-                            as.integer(best_schedule$node_id) else integer(0),
-    best_preferences    = best_prefs
+                            as.integer(stats::na.omit(best_schedule$node_id)) else integer(0),
+    best_preferences    = best_prefs,
+    repair_used         = isTRUE(attr(best_schedule, "repaired"))
   )
 }
 
