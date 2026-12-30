@@ -1,0 +1,41 @@
+Trials per algorithm: 35 
+Failed: 0  Hard violations in all trials: 0  Different schedules: 105 of 105 
+
+Fitness
+        mean    sd median    min    max
+GA  195314.5 109.5 195326 195144 195497
+ACO 195597.6 147.4 195637 195359 195788
+SA  196468.8 200.9 196510 196015 196758
+
+Computation time (seconds)
+     mean   sd median  min   max
+GA  198.7 79.8  181.8 87.3 349.7
+ACO 195.6 86.6  208.7 63.8 333.1
+SA   61.7 37.1   58.9 14.9 122.2
+
+=== ANCOVA: fitness by algorithm, covariate = log(computation time) ===
+Equal slopes assumption: p = 0.126 
+Analysis of Variance Table
+
+Response: fitness
+           Df   Sum Sq  Mean Sq F value    Pr(>F)    
+log_time    1  6869786  6869786  1711.7 < 2.2e-16 ***
+algorithm   2 20580089 10290044  2563.9 < 2.2e-16 ***
+Residuals 101   405358     4013                      
+---
+Signif. codes:  0 '***' 0.001 '**' 0.01 '*' 0.05 '.' 0.1 ' ' 1
+Residual normality p = 0.949 | equal variances p = 0.278 
+
+Adjusted mean fitness at 116 seconds
+  algorithm      fit      lwr      upr
+1        GA 195200.0 195176.5 195223.4
+2       ACO 195496.5 195473.5 195519.4
+3        SA 196684.5 196656.2 196712.7
+
+Pairwise differences at equal time (Holm)
+  comparison difference        p   p_holm
+1   ACO - GA        296 3.00e-30 3.00e-30
+2    SA - GA       1482 3.86e-60 1.16e-59
+3   SA - ACO       1201 2.84e-59 5.67e-59
+
+H0 rejected: fitness differs between the algorithms after adjusting for computation time.

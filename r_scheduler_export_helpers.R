@@ -1,1565 +1,224 @@
-# Shared R export and independent hard-constraint checks for ACO/SA runners.
+###############################################################################
+# r_scheduler_export_helpers.R - Independent validation, irregular students,
+# and Excel export shared by GA, ACO and SA.
+#
+# Nothing here creates or changes a schedule.  The checks read only the exported
+# table and the input data, not the graph used by the searches.
+###############################################################################
+if (!exists("calculate_fitness")) source("04_fitness_calculation.R")
 
-format_schedule_for_export <- function(schedule, data) {
-  schedule <- as.data.frame(schedule)
-  offering <- data$offerings[, c("offering_id", "Dept"), drop = FALSE]
-  section  <- data$sections[,  c("section_id",  "student_count"), drop = FALSE]
-  schedule$Dept          <- offering$Dept[match(schedule$offering_id, offering$offering_id)]
-  schedule$student_count <- section$student_count[match(schedule$section_id, section$section_id)]
-  show_hour <- function(x)
-    sprintf("%02d:00 %s",
-            ifelse(x %% 12L == 0L, 12L, x %% 12L),
-            ifelse(x < 12L, "AM", "PM"))
-  schedule$time_formatted <- paste(show_hour(schedule$hour_start),
-                                   show_hour(schedule$hour_end), sep = " - ")
-  schedule <- schedule[order(
-    match(schedule$day, c("Monday","Tuesday","Wednesday","Thursday","Friday")),
-    schedule$hour_start, schedule$room_id), , drop = FALSE]
-  required <- c("offering_id","meeting_idx","course_code","section_id","faculty_id",
-                "Dept","day","hour_start","hour_end","time_formatted","duration",
-                "room_id","room_cap","student_count")
-  schedule[, intersect(required, names(schedule)), drop = FALSE]
-}
+# Violations of every rule, one row per offending item: rule, item, detail.
+find_violations <- function(s, data) {
+  s <- as.data.frame(s); o <- data$offerings; fac <- data$faculty; out <- list()
+  add <- function(rule, item, detail) if (length(item))
+    out[[length(out) + 1L]] <<- data.frame(rule = rule, item = as.character(item), detail = as.character(detail))
+  i <- match(s$offering_id, o$offering_id); f <- match(s$faculty_id, fac$faculty_id)
+  r <- match(s$room_id, data$rooms$room_id); day <- match(s$day, DAY_NAMES)
+  mg <- o$merge_group_id[i]
+  class_key <- ifelse(is.na(mg), paste0("O", s$offering_id), paste0("M", mg))
+  one <- !duplicated(paste(class_key, s$meeting_idx))          # one row per actual class meeting
 
-# Map each schedule row to its candidate node_id via the
-# (offering, meeting, day, hour_start, room) key.  Rows whose placement is
-# legal but absent from the sampled candidate nodes get NA — callers keep the
-# full repaired schedule and simply skip NA ids during pheromone updates.
-attach_matched_node_ids <- function(schedule_df, nodes) {
-  if (is.null(schedule_df) || nrow(schedule_df) == 0L) return(schedule_df)
-  node_key  <- paste(nodes$offering_id, nodes$meeting_idx,
-                     nodes$day, nodes$hour_start, nodes$room_id, sep = "|")
-  node_lookup <- setNames(nodes$node_id, node_key)
-  keys <- paste(schedule_df$offering_id, schedule_df$meeting_idx,
-                schedule_df$day, schedule_df$hour_start, schedule_df$room_id, sep = "|")
-  schedule_df$node_id <- as.integer(node_lookup[keys])
-  schedule_df
-}
+  want <- unlist(Map(function(id, p) paste(id, seq_along(unlist(p)), unlist(p)), o$offering_id, o$meeting_patterns))
+  have <- paste(s$offering_id, s$meeting_idx, s$duration)
+  add("required_hours_and_meetings", setdiff(want, have), "missing meeting (offering, meeting, hours)")
+  add("required_hours_and_meetings", c(setdiff(have, want), have[duplicated(have)]), "extra meeting")
+  x <- s$hour_end > 20 | s$hour_start < 7; add("within_7am_to_8pm", s$offering_id[x], s$day[x])
+  x <- (s$day == "Monday" & s$hour_start < 8) | (s$day == "Wednesday" & s$hour_start < 13 & s$hour_end > 11)
+  add("flag_ceremony_and_campus_break", s$offering_id[x], paste(s$day, s$hour_start)[x])
+  x <- is.na(r) | data$rooms$Dept[r] != o$Dept[i]; add("suitable_room", s$offering_id[x], s$room_id[x])
+  fc <- data$raw_data$faculty_course
+  x <- !(paste(fac$Faculty[f], o$course_num[i]) %in% paste(fc$Faculty, fc$Course))
+  add("faculty_teaching_area", s$offering_id[x], s$faculty_id[x])
+  size <- tapply(o$student_count[i], paste(class_key, s$meeting_idx), sum)[paste(class_key, s$meeting_idx)]
+  x <- one & (size > CLASS_SIZE_CAP | size > data$rooms$capacity[r]); add("room_capacity", class_key[x], size[x])
 
-validate_r_schedule <- function(schedule, data) {
-
-  # ── Coverage ──────────────────────────────────────────────────────────────
-  expected_keys <- paste(
-    rep(data$offerings$offering_id, lengths(data$offerings$meeting_patterns)),
-    unlist(lapply(data$offerings$meeting_patterns, seq_along)), sep = "|"
-  )
-  actual_keys <- paste(schedule$offering_id, schedule$meeting_idx, sep = "|")
-  coverage_violations <- sum(!(expected_keys %in% actual_keys)) +
-    sum(duplicated(actual_keys)) +
-    sum(!(actual_keys %in% expected_keys))
-
-  # ── Helpers: group key builder ────────────────────────────────────────────
-  # Used by lunch() and straight_hours() which operate on the full schedule.
-  # overlaps() builds its own key from a potentially deduplicated view.
-  grp_key <- function(id) paste(schedule[[id]], schedule$day, sep = "|")
-
-  # ── Merged-class deduplication keys ───────────────────────────────────────
-  # Merged classes emit one row per member offering, all with identical
-  # (faculty_id, room_id, day, hour_start, hour_end).  For faculty_overlap
-  # and room_overlap those duplicate rows are the same physical slot — they
-  # must not be counted as conflicts with each other.
-  #
-  # mg_slot_key: uniquely identifies one physical class slot.  For a merged
-  # unit it is "M|<merge_group_id>|<meeting_idx>"; for a solo offering it is
-  # "O|<offering_id>|<meeting_idx>".  Rows that share mg_slot_key represent
-  # the same slot and should be collapsed to one before overlap checking for
-  # room and faculty (but NOT for section — each member section is a distinct
-  # entity that must be checked independently).
-  #
-  # Build mg_slot_key now so the merged-class rules block below can reuse it
-  # instead of recomputing mg_map twice.
-  mg_map      <- setNames(data$offerings$merge_group_id, data$offerings$offering_id)
-  mg_slot_key <- ifelse(
-    is.na(mg_map[as.character(schedule$offering_id)]),
-    paste0("O|", schedule$offering_id, "|", schedule$meeting_idx),
-    paste0("M|", mg_map[as.character(schedule$offering_id)], "|", schedule$meeting_idx)
-  )
-  # One representative row index per physical slot (first occurrence).
-  dedup_idx <- !duplicated(mg_slot_key)
-
-  # ── Overlaps — O(n log n) sort-and-scan per group ─────────────────────────
-  # For faculty_id and room_id: operate on the deduplicated view so merged
-  # rows don't self-count.  For section_id: use all rows (each section is
-  # independent and must be checked against all others on the same day).
-  overlaps <- function(id, use_dedup = TRUE) {
-    sched_view <- if (use_dedup && id != "section_id")
-      schedule[dedup_idx, , drop = FALSE]
-    else
-      schedule
-    gk   <- paste(sched_view[[id]], sched_view$day, sep = "|")
-    s    <- sched_view$hour_start
-    e    <- sched_view$hour_end
-    total <- 0L
-    for (k in unique(gk)) {
-      idx <- which(gk == k)
-      if (length(idx) < 2L) next
-      ord <- order(s[idx])
-      si  <- s[idx[ord]]
-      ei  <- e[idx[ord]]
-      max_end <- ei[1L]
-      for (ii in 2L:length(si)) {
-        if (si[ii] < max_end) total <- total + 1L
-        if (ei[ii] > max_end) max_end <- ei[ii]
-      }
-    }
-    total
-  }
-
-  # ── Lunch — vectorised per group ──────────────────────────────────────────
-  # A violation = all three of hours 10, 11, 12 are covered (i.e., some
-  # meeting's [hour_start, hour_end) spans that hour).  Test all three hours
-  # with vectorised any() instead of inner vapply.
-  lunch <- function(id) {
-    gk <- grp_key(id)
-    s  <- schedule$hour_start
-    e  <- schedule$hour_end
-    violations <- 0L
-    for (k in unique(gk)) {
-      idx  <- which(gk == k)
-      si   <- s[idx]
-      ei   <- e[idx]
-      h10  <- any(si <= 10L & ei > 10L)
-      h11  <- any(si <= 11L & ei > 11L)
-      h12  <- any(si <= 12L & ei > 12L)
-      if (h10 && h11 && h12) violations <- violations + 1L
-    }
-    violations
-  }
-
-  # ── Straight hours — vectorised hour expansion ────────────────────────────
-  # Expand each meeting into its constituent hours using sequence(), then
-  # use rle(diff()) on the sorted unique hour vector.  This avoids a nested
-  # lapply+seq loop and an inner for-loop over rle components.
-  straight_hours <- function(id, limit = 4L) {
-    gk     <- grp_key(id)
-    s      <- schedule$hour_start
-    dur    <- schedule$hour_end - schedule$hour_start   # duration in hours
-    excess <- 0L
-    for (k in unique(gk)) {
-      idx <- which(gk == k)
-      if (length(idx) == 0L) next
-      # Expand: for each row expand [hour_start, hour_end) into individual hours
-      all_hrs <- sort(unique(unlist(mapply(
-        function(st, d) seq.int(st, st + d - 1L),
-        s[idx], dur[idx], SIMPLIFY = FALSE
-      ))))
-      if (length(all_hrs) <= limit) next
-      # rle on consecutive differences: a block of k consecutive 1s covers k+1 hours
-      r <- rle(diff(all_hrs))
-      for (ri in seq_along(r$lengths)) {
-        if (r$values[ri] != 1L) next
-        block_len <- r$lengths[ri] + 1L
-        if (block_len > limit) excess <- excess + (block_len - limit)
-      }
-    }
-    excess
-  }
-
-  # ── Split-meeting same-day ─────────────────────────────────────────────────
-  split_meeting_same_day <- sum(vapply(
-    split(as.character(schedule$day), schedule$offering_id),
-    function(days) sum(duplicated(days)), integer(1)
-  ))
-
-  # ── Department-room, faculty availability ─────────────────────────────────
-  room_dept <- data$rooms$Dept[match(schedule$room_id, data$rooms$room_id)]
-  fac_num   <- data$faculty$Faculty[match(schedule$faculty_id, data$faculty$faculty_id)]
-  # Pre-split faculty_time by Faculty×Day key for fast lookup
-  ft <- data$raw_data$faculty_time
-  ft_key <- paste(ft$Faculty, ft$Day, sep = "|")
-  available <- vapply(seq_len(nrow(schedule)), function(i) {
-    key <- paste(fac_num[i],
-                 match(schedule$day[i],
-                       c("Monday","Tuesday","Wednesday","Thursday","Friday")),
-                 sep = "|")
-    win <- ft[ft_key == key, , drop = FALSE]
-    !nrow(win) || any(schedule$hour_start[i] >= win$Time_from &
-                        schedule$hour_end[i]   <= win$Time_to)
-  }, logical(1))
-
-  faculty_rules <- faculty_schedule_rule_summary(schedule, data)
-
-  # ── Merged-class rules ────────────────────────────────────────────────────
-  # mg_map and mg_slot_key were already computed above for the dedup logic.
-  # Reuse them here; just attach to the schedule data frame for the loop below.
-  schedule$mg             <- mg_slot_key
-  schedule$merge_group_id <- mg_map[as.character(schedule$offering_id)]
-
-  # merged_coherence: every row in same merge group must share
-  # (faculty_id, day, hour_start, hour_end, room_id).
-  merged_coherence <- 0L
-  for (k in unique(schedule$mg)) {
-    mem <- schedule[schedule$mg == k, , drop = FALSE]
-    if (nrow(mem) <= 1L) next
-    if (!(length(unique(mem$faculty_id)) == 1L &&
-          length(unique(mem$day))        == 1L &&
-          length(unique(mem$hour_start)) == 1L &&
-          length(unique(mem$hour_end))   == 1L &&
-          length(unique(mem$room_id))    == 1L))
-      merged_coherence <- merged_coherence + 1L
-  }
-
-  # merged_capacity: sum(student_count) per merge group <= 56 AND <= room_cap.
-  merged_capacity <- 0L
-  for (k in unique(schedule$mg)) {
-    mem <- schedule[schedule$mg == k, , drop = FALSE]
-    if (nrow(mem) <= 1L) next
-    total_stu    <- sum(mem$student_count)
-    room_cap_val <- unique(mem$room_cap)[1L]
-    if (total_stu > 56L)          merged_capacity <- merged_capacity + (total_stu - 56L)
-    if (total_stu > room_cap_val) merged_capacity <- merged_capacity + (total_stu - room_cap_val)
-  }
-
-  # room_capacity — Rule 4: 56-student class size cap.
-  #
-  # For unmerged (solo) offerings: every row's student_count must be ≤ 56.
-  # The physical room capacity (60) is a separate concern handled by the
-  # room assignment logic; Rule 4 specifically limits class size to 56.
-  #
-  # For merged offerings: the group total is already checked by
-  # merged_capacity above (sum ≤ 56).  Solo rows that belong to a merge
-  # group are excluded here to avoid double-counting.
-  #
-  # Count the number of ROWS (one per offering meeting) that exceed 56,
-  # so the violation count maps directly to the number of over-cap classes.
-  CLASS_SIZE_CAP <- 56L
-  solo_mask <- is.na(schedule$merge_group_id)   # TRUE = not part of a merge
-  class_size_violations <- sum(
-    solo_mask & !is.na(schedule$student_count) & schedule$student_count > CLASS_SIZE_CAP
-  )
-
-  # ── Faculty-course qualification ───────────────────────────────────────────
-  # A row violates when the assigned faculty is not listed in FacultyCourse for
-  # that course.  Rows whose course has no FacultyCourse entries at all fail
-  # the same membership test and are counted here, so source-data gaps can no
-  # longer hide behind a "0 violations" report.  This rule is reported (and
-  # exported) but deliberately EXCLUDED from hard_rules gating everywhere:
-  # faculty is fixed per offering at load time, so repair-by-rescheduling can
-  # never fix it — only adding the missing FacultyCourse rows can.
-  fac_course_qual_violations <- 0L
-  fc_raw <- if (!is.null(data$raw_data) && !is.null(data$raw_data$faculty_course))
-    data$raw_data$faculty_course else NULL
-  if (!is.null(fc_raw) &&
-      all(c("course_num", "faculty_num") %in% names(data$offerings))) {
-    off_course <- data$offerings$course_num[match(schedule$offering_id,
-                                                   data$offerings$offering_id)]
-    off_facnum <- data$offerings$faculty_num[match(schedule$offering_id,
-                                                   data$offerings$offering_id)]
-    fc_pairs   <- paste(fc_raw$Course, fc_raw$Faculty, sep = "|")
-    pair_keys  <- paste(off_course, off_facnum, sep = "|")
-    ok         <- !is.na(pair_keys)
-    fac_course_qual_violations <- sum(ok & !(pair_keys[ok] %in% fc_pairs))
-  }
-
-  data.frame(
-    rule = c("coverage", "end_by_20", "department_room", "room_capacity",
-             "room_overlap", "faculty_overlap", "section_overlap",
-             "faculty_lunch", "section_lunch",
-             "section_straight_hours", "faculty_straight_hours",
-             "merged_class_coherence", "merged_class_capacity",
-             "faculty_availability",
-             "split_meetings_different_days",
-             "faculty_minimum_teaching_hours", "faculty_overtime_limit",
-             "faculty_total_waiting_time",
-             "faculty_course_qualification"),
-    violations = c(
-      coverage_violations,
-      sum(schedule$hour_end > 20L),
-      sum(schedule$Dept != room_dept),
-      class_size_violations,
-      overlaps("room_id"), overlaps("faculty_id"), overlaps("section_id", use_dedup = FALSE),
-      lunch("faculty_id"), lunch("section_id"),
-      straight_hours("section_id", 4L), straight_hours("faculty_id", 4L),
-      merged_coherence, merged_capacity,
-      sum(!available),
-      split_meeting_same_day,
-      sum(faculty_rules$teaching_hours < faculty_rules$FTE),
-      sum(faculty_rules$overtime       > faculty_rules$max_overtime),
-      sum(!is.na(faculty_rules$max_waiting_time) &
-            faculty_rules$total_waiting_time > faculty_rules$max_waiting_time),
-      fac_course_qual_violations
-    )
-  )
-}
-
-make_r_schedule_tasks <- function(data) {
-  rows <- lapply(seq_len(nrow(data$offerings)), function(i) {
-    pattern <- as.integer(data$offerings$meeting_patterns[[i]])
-    data.frame(
-      offering_id    = data$offerings$offering_id[i],
-      meeting_idx    = seq_along(pattern),
-      duration       = pattern,
-      course_code    = data$offerings$course_code[i],
-      section_id     = data$offerings$section_id[i],
-      faculty_id     = data$offerings$faculty_id[i],
-      Dept           = data$offerings$Dept[i],
-      merge_group_id = if (!is.null(data$offerings$merge_group_id))
-        rep(data$offerings$merge_group_id[i], length(pattern))
-      else
-        rep(NA_integer_, length(pattern)),
-      student_count  = if (!is.null(data$offerings$student_count))
-        rep(data$offerings$student_count[i], length(pattern))
-      else
-        rep(NA_integer_, length(pattern)),
-      stringsAsFactors = FALSE
-    )
+  hours <- function(rows) unlist(Map(function(a, b) seq.int(a, b - 1L), s$hour_start[rows], s$hour_end[rows]))
+  by_day <- function(id, rows, fun) for (g in split(rows, paste(id[rows], s$day[rows]))) fun(g, sort(hours(g)))
+  check_day <- function(label, id, rows, vacant) by_day(id, rows, function(g, h) {
+    item <- id[g[1L]]; d <- s$day[g[1L]]
+    if (anyDuplicated(h)) add(paste0(label, "_overlap"), item, d)
+    h <- unique(h)
+    if (label == "room") return()
+    run <- max(tabulate(cumsum(c(1L, diff(h) != 1L))))
+    if (run > 4L) add(paste0(label, "_max_4_straight_hours"), item, paste(d, run, "hours"))
+    if (all(10:12 %in% h)) add(paste0(label, "_lunch_hour_10_to_1"), item, d)
+    if (vacant && any(diff(h) > 3L)) add("section_vacant_max_2_hours", item, paste(d, max(diff(h)) - 1L, "hours vacant"))
   })
-  do.call(rbind, rows)
+  check_day("section", s$section_id, seq_len(nrow(s)), TRUE)
+  check_day("faculty", s$faculty_id, which(one), FALSE)
+  check_day("room", s$room_id, which(one), FALSE)
+
+  for (g in split(seq_len(nrow(s)), class_key)) {
+    if (length(unique(s$room_id[g])) > 1L) add("same_room_every_meeting", class_key[g[1L]], "")
+    if (length(unique(s$faculty_id[g])) > 1L) add("one_faculty_per_class", class_key[g[1L]], "")
+    when <- unique(data.frame(m = s$meeting_idx[g], d = s$day[g], h = s$hour_start[g]))
+    if (anyDuplicated(when$m)) add("merged_sections_together", class_key[g[1L]], "")
+    if (anyDuplicated(when$d)) add("meetings_on_different_days", class_key[g[1L]], "")
+  }
+
+  load <- faculty_schedule_rule_summary(s[one, ], data)
+  x <- load$teaching_hours < load$FTE
+  add("faculty_minimum_FTE_hours", load$faculty_id[x], paste(load$teaching_hours, "of", load$FTE)[x])
+  over <- load$overtime - load$max_overtime
+  add("faculty_overload_limit", rep(load$faculty_id, pmax(over, 0)), rep(paste(over, "hours above the limit of", load$max_overtime), pmax(over, 0)))
+  x <- !is.na(load$max_waiting_time) & load$total_waiting_time > load$max_waiting_time
+  add("faculty_waiting_time", load$faculty_id[x], paste(load$total_waiting_time, "of", load$max_waiting_time)[x])
+  for (g in split(which(one), s$faculty_id[one])) {
+    k <- f[g[1L]]; b <- fac$reporting_start[k]; if (is.na(b)) next
+    n <- sum(pmax(0L, pmin(s$hour_end[g], b + 9L) - pmax(s$hour_start[g], b)))
+    if (n > fac$FTE[k]) add("admin_overload_outside_reporting_time", fac$faculty_id[k], paste(n, "hours in reporting time, FTE", fac$FTE[k]))
+  }
+  po <- data$raw_data$pref_overload; q <- match(po$Faculty, fac$Faculty); ot <- load$overtime[q]
+  x <- ot < po$Min_OT | ot > po$Max_OT
+  add("faculty_preferred_overload", fac$faculty_id[q][x], sprintf("%d hours, prefers %d to %d", as.integer(ot), po$Min_OT, po$Max_OT)[x])
+  ft <- data$raw_data$faculty_time
+  x <- vapply(which(one), function(j) {
+    w <- ft[ft$Faculty == fac$Faculty[f[j]], ]
+    nrow(w) > 0L && !any(w$Day == day[j] & s$hour_start[j] >= w$Time_from & s$hour_end[j] <= w$Time_to)
+  }, NA)
+  j <- which(one)[x]; add("faculty_preferred_time", s$faculty_id[j], paste(s$day, s$hour_start)[j])
+  if (length(out)) do.call(rbind, out) else data.frame(rule = character(), item = character(), detail = character())
 }
 
-# ── build_task_index ──────────────────────────────────────────────────────────
-# Shared by GA (05_genetic_algorithm.R) and ACO (06_ant_colony.R).
-# Returns a data frame with one row per (offering, meeting) task plus the pool
-# of candidate node_ids available for each task from the nodes table.
-build_task_index <- function(nodes, data) {
-  mg_map <- setNames(data$offerings$merge_group_id, data$offerings$offering_id)
+HARD_RULES <- c("required_hours_and_meetings", "within_7am_to_8pm", "flag_ceremony_and_campus_break",
+  "suitable_room", "faculty_teaching_area", "room_capacity", "section_overlap", "faculty_overlap", "room_overlap",
+  "section_max_4_straight_hours", "faculty_max_4_straight_hours", "section_lunch_hour_10_to_1",
+  "faculty_lunch_hour_10_to_1", "section_vacant_max_2_hours", "same_room_every_meeting", "one_faculty_per_class",
+  "merged_sections_together", "meetings_on_different_days", "faculty_minimum_FTE_hours", "faculty_waiting_time",
+  "admin_overload_outside_reporting_time", "faculty_overload_limit")
+OVERLOAD_RULE <- "faculty_overload_limit"
+SOFT_RULES <- c("faculty_preferred_time", "faculty_preferred_overload")
 
-  unit_key_for <- function(oid, midx) {
-    mg <- mg_map[[as.character(oid)]]
-    base <- if (!is.null(mg) && !is.na(mg)) paste0("M|", mg) else paste0("O|", oid)
-    paste0(base, "::", midx)
-  }
-
-  tasks <- make_r_schedule_tasks(data)
-  tasks$.task_key  <- paste0(tasks$offering_id, "::", tasks$meeting_idx)
-  tasks$.unit_key  <- mapply(unit_key_for, tasks$offering_id, tasks$meeting_idx,
-                             SIMPLIFY = TRUE)
-
-  node_uk_key <- paste0(nodes$unit_key, "::", nodes$meeting_idx)
-
-  tasks$.node_pool    <- lapply(tasks$.unit_key, function(uk)
-    as.integer(nodes$node_id[node_uk_key == uk]))
-  tasks$.n_candidates <- vapply(tasks$.node_pool, length, integer(1))
-
-  # Drop tasks with zero candidates — they cannot be scheduled.
-  tasks[tasks$.n_candidates > 0L, , drop = FALSE]
+validate_r_schedule <- function(schedule, data, found = find_violations(schedule, data)) {
+  rules <- c(HARD_RULES, SOFT_RULES)
+  stopifnot(all(found$rule %in% rules))
+  data.frame(rule = rules,
+             type = rep(c("Hard", "Soft (reported)"), c(length(HARD_RULES), length(SOFT_RULES))),
+             violations = as.integer(table(factor(found$rule, levels = rules))))
 }
 
-is_r_faculty_available <- function(faculty_num, day, hours, faculty_time) {
-  day_num <- match(day, c("Monday", "Tuesday", "Wednesday", "Thursday", "Friday"))
-  windows <- faculty_time[faculty_time$Faculty == faculty_num &
-                            faculty_time$Day == day_num, , drop = FALSE]
-  !nrow(windows) || any(vapply(seq_len(nrow(windows)), function(i) {
-    all(hours >= windows$Time_from[i] & hours < windows$Time_to[i])
-  }, logical(1)))
+# Irregular students: each one is a section of a single student who joins
+# existing classes.  Requests are filled while seats remain and only when the
+# student's own week keeps every student hard constraint.
+enroll_irregular_students <- function(schedule, data, rules = build_day_rule_tables()$section) {
+  irr <- as.data.frame(data$raw_data$irregular); s <- as.data.frame(schedule); o <- data$offerings
+  if (!nrow(irr)) return(NULL)
+  mg <- o$merge_group_id
+  cls <- ifelse(is.na(mg), paste0("O", o$offering_id), paste0("M", mg))
+  first <- !duplicated(cls); keys <- cls[first]; course <- o$course_num[first]
+  seats <- CLASS_SIZE_CAP - as.integer(tapply(o$student_count, cls, sum)[keys])
+  week <- matrix(0L, length(keys), 5L)
+  use <- s[s$offering_id %in% o$offering_id[first], ]
+  a <- match(use$offering_id, o$offering_id[first]); d <- match(use$day, DAY_NAMES)
+  for (j in seq_len(nrow(use))) week[a[j], d[j]] <- bitwOr(week[a[j], d[j]], hours_mask(use$hour_start[j], use$duration[j]))
+  options <- split(seq_along(keys), course)
+  demand <- table(irr$Course)
+  irr$class <- NA_integer_; irr$reason <- ""
+  for (rows in split(seq_len(nrow(irr)), irr$Student)) {
+    mine <- integer(5)
+    rows <- rows[order(-demand[as.character(irr$Course[rows])])]
+    repeat {                                     # an added class can close a gap for another
+      added <- FALSE
+      for (q in rows[is.na(irr$class[rows])]) {
+        k <- options[[as.character(irr$Course[q])]]
+        if (is.null(k)) { irr$reason[q] <- "Course not offered"; next }
+        k <- k[seats[k] > 0L]
+        if (!length(k)) { irr$reason[q] <- "No seat left"; next }
+        fits <- vapply(k, function(x) all(bitwAnd(mine, week[x, ]) == 0L) && all(rules[bitwOr(mine, week[x, ]) + 1L]), NA)
+        if (!any(fits)) { irr$reason[q] <- "Conflict with the student's other classes"; next }
+        k <- k[fits]; k <- k[which.max(seats[k])]
+        mine <- bitwOr(mine, week[k, ]); seats[k] <- seats[k] - 1L
+        irr$class[q] <- k; irr$reason[q] <- "Enrolled"; added <- TRUE
+      }
+      if (!added) break
+    }
+  }
+  out <- data.frame(Student = irr$Student, Course = irr$Course, Status = irr$reason,
+                    offering_id = o$offering_id[first][irr$class], section_id = o$section_id[first][irr$class])
+  need <- table(factor(irr$Course, levels = names(options)))
+  room <- vapply(names(options), function(c) sum(CLASS_SIZE_CAP - tapply(o$student_count, cls, sum)[keys[options[[c]]]]), 0)
+  summary <- data.frame(Course = as.integer(names(options)), Requests = as.integer(need), Free_Seats = as.integer(room),
+                        Enrolled = as.integer(table(factor(irr$Course[!is.na(irr$class)], levels = names(options)))))
+  summary$Not_Enrolled <- summary$Requests - summary$Enrolled
+  summary$Seat_Shortage <- pmax(0L, summary$Requests - summary$Free_Seats)
+  list(detail = out, summary = summary[summary$Requests > 0L, ][order(-summary$Not_Enrolled[summary$Requests > 0L]), ])
 }
 
-# Pre-flight check: verify every dept that has offerings also has at least one
-# room large enough for its biggest section.  Returns a character vector of
-# human-readable problem descriptions (empty = all clear).
-preflight_room_feasibility <- function(data) {
-  section_size <- setNames(data$sections$student_count, data$sections$section_id)
-  problems <- character(0)
-
-  # Rule 4: 56-student class size cap.  Sections exceeding this cannot be
-  # fixed by the scheduler — flag them as data quality warnings so the user
-  # knows before 200 repair attempts are burned.
-  oversize <- data$sections[!is.na(data$sections$student_count) &
-                               data$sections$student_count > 56L, , drop = FALSE]
-  if (nrow(oversize) > 0L) {
-    problems <- c(problems, sprintf(
-      "Rule 4 (56-student cap): %d section(s) exceed 56 students in source data — these will appear as room_capacity violations in the output. Max observed: %d students.",
-      nrow(oversize), max(oversize$student_count, na.rm = TRUE)
-    ))
-  }
-
-  for (dept in unique(data$offerings$Dept)) {
-    dept_rooms <- data$rooms[!is.na(data$rooms$Dept) & data$rooms$Dept == dept, , drop = FALSE]
-    if (!nrow(dept_rooms)) {
-      problems <- c(problems, sprintf("Dept %s has offerings but NO rooms at all.", dept))
-      next
-    }
-    off_in_dept <- data$offerings[data$offerings$Dept == dept, , drop = FALSE]
-    for (sid in unique(off_in_dept$section_id)) {
-      need <- section_size[[sid]]
-      if (is.na(need) || is.null(need)) next
-      if (!any(dept_rooms$capacity >= need))
-        problems <- c(problems, sprintf(
-          "Dept %s: section %s needs capacity %d but largest room is %d.",
-          dept, sid, need, max(dept_rooms$capacity)))
-    }
-  }
-  problems
+format_schedule_for_export <- function(s) {
+  hour <- function(x) sprintf("%02d:00 %s", ifelse(x %% 12L == 0L, 12L, x %% 12L), ifelse(x < 12L, "AM", "PM"))
+  s$time_formatted <- paste(hour(s$hour_start), hour(s$hour_end), sep = " - ")
+  s <- s[order(match(s$day, DAY_NAMES), s$hour_start, s$room_id, s$offering_id), ]
+  s[, c("offering_id", "meeting_idx", "course_code", "section_id", "faculty_id", "Dept", "day", "hour_start",
+        "hour_end", "time_formatted", "duration", "room_id", "room_cap", "student_count")]
 }
 
-# ─────────────────────────────────────────────────────────────────────────────
-# construct_verified_r_schedule
-#
-# Optimisation notes vs. original:
-#
-#  • Busy-state is stored as a named integer-vector "bitset" (one element per
-#    entity×day key, value = bitmask over hours 7–20 where bit k = hour k+7).
-#    is_free/reserve/lunch_ok/straight_ok now do bitwise ops instead of one
-#    exists()/assign() call per hour.
-#
-#  • blocked_slots from data$blocked_slots are enforced before attempting any
-#    placement.  A pre-computed (day × start) boolean lookup prevents classes
-#    from landing in Flag-Ceremony (Mon 7–8) or Campus-Break (Wed 11–13) slots.
-# ─────────────────────────────────────────────────────────────────────────────
-construct_verified_r_schedule <- function(data, seed, max_choices = 100L) {
-  set.seed(seed)
-  tasks        <- make_r_schedule_tasks(data)
-  section_size <- setNames(data$sections$student_count,  data$sections$section_id)
-  faculty_num  <- setNames(data$offerings$faculty_num,   data$offerings$offering_id)
-  rooms_per_dept <- table(data$rooms$Dept)
-
-  # ── Unit grouping (merge-aware) ──────────────────────────────────────────
-  tasks$.unit_key <- ifelse(is.na(tasks$merge_group_id),
-    paste0("O|", tasks$offering_id,      "|", tasks$meeting_idx),
-    paste0("M|", tasks$merge_group_id,   "|", tasks$meeting_idx))
-  tasks$.priority_base <- tasks$duration * 1000 +
-    100 / pmax(1, as.numeric(rooms_per_dept[as.character(tasks$Dept)]))
-  unit_first_positions <- match(unique(tasks$.unit_key), tasks$.unit_key)
-  unit_order           <- order(-tasks$.priority_base[unit_first_positions],
-                                runif(length(unit_first_positions)))
-  unit_keys_ordered <- unique(tasks$.unit_key)[unit_order]
-  n_units           <- length(unit_keys_ordered)
-  unit_members      <- lapply(unit_keys_ordered, function(k) which(tasks$.unit_key == k))
-
-  # ── blocked_slots lookup ─────────────────────────────────────────────────
-  # Build a named logical matrix [day, start] to reject blocked (day,start)
-  # pairs instantly without any env lookup.
-  day_names <- c("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")
-  # is_blocked_start[day_idx, start] == TRUE means that hour is in blocked_slots
-  # We need to know if ANY hour of [start, start+dur) is blocked.
-  # Pre-compute a (day × hour) boolean matrix (hours 7..20).
-  blocked_day_hour <- matrix(FALSE, nrow = 5L, ncol = 14L,
-                              dimnames = list(day_names, as.character(7:20)))
-  if (length(data$blocked_slots) > 0L) {
-    ts <- data$time_slots
-    for (bs in data$blocked_slots) {
-      row <- ts[ts$time_slot_id == bs, , drop = FALSE]
-      if (nrow(row) == 0L) next
-      d <- row$day[1L]
-      h <- as.character(row$hour_start[1L])
-      if (d %in% day_names && h %in% colnames(blocked_day_hour))
-        blocked_day_hour[d, h] <- TRUE
-    }
-  }
-  # Returns TRUE if placement [start, start+duration) on given day hits a block
-  any_hour_blocked <- function(day, start, duration) {
-    hours_chr <- as.character(seq.int(start, start + duration - 1L))
-    valid_hrs  <- hours_chr[hours_chr %in% colnames(blocked_day_hour)]
-    if (!length(valid_hrs)) return(FALSE)
-    any(blocked_day_hour[day, valid_hrs])
-  }
-
-  # ── Bitset busy-state ────────────────────────────────────────────────────
-  # Hours 7–20 map to bits 0–13 (bit k = 1L << k corresponds to hour k+7).
-  # One integer per "kind|id|day" key; bitwise OR sets bits, AND checks them.
-  HOUR_OFFSET <- 7L        # hour h → bit (h - HOUR_OFFSET)
-  busy_bits   <- integer(0)   # named integer vector; names are "kind|id|day"
-
-  bitmask <- function(hours) {
-    # Returns an integer bitmask for a vector of hour values (7–20).
-    sum(bitwShiftL(1L, hours - HOUR_OFFSET))
-  }
-
-  get_bits <- function(key) {
-    v <- busy_bits[key]
-    if (is.na(v)) 0L else v
-  }
-
-  is_free_bits <- function(kind, id, day, hours) {
-    key  <- paste(kind, id, day, sep = "|")
-    mask <- bitmask(hours)
-    bitwAnd(get_bits(key), mask) == 0L
-  }
-
-  reserve_bits <- function(kind, id, day, hours) {
-    key <- paste(kind, id, day, sep = "|")
-    cur <- get_bits(key)
-    busy_bits[key] <<- bitwOr(cur, bitmask(hours))
-  }
-
-  lunch_ok_bits <- function(kind, id, day, hours) {
-    # Violation = all three of 10,11,12 occupied (by prior reservations OR
-    # the candidate hours).  At least one must be free after placement.
-    key      <- paste(kind, id, day, sep = "|")
-    cur_mask <- bitwOr(get_bits(key), bitmask(hours))
-    h10 <- bitwAnd(cur_mask, bitwShiftL(1L, 10L - HOUR_OFFSET)) != 0L
-    h11 <- bitwAnd(cur_mask, bitwShiftL(1L, 11L - HOUR_OFFSET)) != 0L
-    h12 <- bitwAnd(cur_mask, bitwShiftL(1L, 12L - HOUR_OFFSET)) != 0L
-    !(h10 && h11 && h12)   # TRUE = lunch is still OK
-  }
-
-  straight_ok_bits <- function(kind, id, day, hours, limit = 4L) {
-    key      <- paste(kind, id, day, sep = "|")
-    cur_mask <- bitwOr(get_bits(key), bitmask(hours))
-    # Extract occupied hours from bitmask
-    occ <- integer(0)
-    for (bit in 0L:13L) {
-      if (bitwAnd(cur_mask, bitwShiftL(1L, bit)) != 0L)
-        occ <- c(occ, bit + HOUR_OFFSET)
-    }
-    if (length(occ) <= limit) return(TRUE)
-    r <- rle(diff(occ))
-    for (ri in seq_along(r$lengths)) {
-      if (r$values[ri] != 1L) next
-      if ((r$lengths[ri] + 1L) > limit) return(FALSE)
-    }
-    TRUE
-  }
-
-  # Offering-day registry — kept as a separate named logical vector for speed
-  offering_day_placed <- logical(0)  # names: "oid|day"
-
-  offering_day_blocked_by_any <- function(oid_vec, day) {
-    keys <- paste(oid_vec, day, sep = "|")
-    any(keys %in% names(offering_day_placed))
-  }
-
-  mark_offering_days <- function(oid_vec, day) {
-    keys <- paste(oid_vec, day, sep = "|")
-    offering_day_placed[keys] <<- TRUE
-  }
-
-  # ── Placement check closure ───────────────────────────────────────────────
-  placement_ok_for_all_members <- function(member_tasks, day, hours, use_fac_avail) {
-    # Section checks
-    for (sid in member_tasks$section_id) {
-      if (!is_free_bits("S", sid, day, hours))        return(FALSE)
-      if (!lunch_ok_bits("S", sid, day, hours))       return(FALSE)
-      if (!straight_ok_bits("S", sid, day, hours, 4L)) return(FALSE)
-    }
-    # Faculty checks
-    fac_id <- member_tasks$faculty_id[1L]
-    if (!is_free_bits("F", fac_id, day, hours))        return(FALSE)
-    if (!lunch_ok_bits("F", fac_id, day, hours))       return(FALSE)
-    if (!straight_ok_bits("F", fac_id, day, hours, 4L)) return(FALSE)
-    # Faculty availability windows (optional)
-    if (use_fac_avail) {
-      for (oid in member_tasks$offering_id) {
-        f_num <- faculty_num[[as.character(oid)]]
-        if (!is.na(f_num) &&
-            !is_r_faculty_available(f_num, day, hours, data$raw_data$faculty_time))
-          return(FALSE)
-      }
-    }
-    TRUE
-  }
-
-  # ── Score a candidate placement (minimise span growth) ───────────────────
-  entity_day_span_bits <- function(kind, id, day) {
-    key <- paste(kind, id, day, sep = "|")
-    cur <- get_bits(key)
-    if (cur == 0L) return(c(NA_integer_, NA_integer_))
-    occ <- integer(0)
-    for (bit in 0L:13L)
-      if (bitwAnd(cur, bitwShiftL(1L, bit)) != 0L) occ <- c(occ, bit + HOUR_OFFSET)
-    c(min(occ), max(occ) + 1L)
-  }
-
-  score_candidate_placement <- function(member_tasks, day, c_start, c_end) {
-    fac_id <- member_tasks$faculty_id[1L]
-    rng    <- entity_day_span_bits("F", fac_id, day)
-    if (is.na(rng[1L])) {
-      fac_delta <- c_end - c_start
-    } else {
-      fac_delta <- (max(rng[2L], c_end) - min(rng[1L], c_start)) - (rng[2L] - rng[1L])
-    }
-    sec_delta <- 0L
-    for (sid in member_tasks$section_id) {
-      s_rng <- entity_day_span_bits("S", sid, day)
-      if (is.na(s_rng[1L])) {
-        sec_delta <- sec_delta + (c_end - c_start)
-      } else {
-        sec_delta <- sec_delta +
-          (max(s_rng[2L], c_end) - min(s_rng[1L], c_start)) - (s_rng[2L] - s_rng[1L])
-      }
-    }
-    fac_delta * 2L + sec_delta
-  }
-
-  # ── Main scheduling loop ──────────────────────────────────────────────────
-  rows <- vector("list", n_units)
-
-  for (ui in seq_len(n_units)) {
-    member_idx    <- unit_members[[ui]]
-    mt            <- tasks[member_idx, , drop = FALSE]
-    group_duration <- mt$duration[1L]
-    dept           <- mt$Dept[1L]
-    fac_id         <- mt$faculty_id[1L]
-    student_sum    <- sum(mt$student_count, na.rm = TRUE)
-    need           <- if (is.na(student_sum) || student_sum == 0L)
-      max(section_size[[mt$section_id]], 1L, na.rm = TRUE) else student_sum
-
-    # Prefer dept-matched rooms; fall back to any room with sufficient capacity
-    candidate_rooms <- data$rooms[
-      !is.na(data$rooms$Dept) & data$rooms$Dept == dept &
-        data$rooms$capacity >= need, , drop = FALSE]
-    if (!nrow(candidate_rooms))
-      candidate_rooms <- data$rooms[data$rooms$capacity >= need, , drop = FALSE]
-    if (!nrow(candidate_rooms)) return(NULL)
-
-    # ── Pass 1: full constraints including faculty availability ─────────────
-    choices <- list()
-    for (day in sample(day_names)) {
-      if (offering_day_blocked_by_any(mt$offering_id, day)) next
-      for (start in sample(seq.int(7L, 20L - group_duration))) {
-        if (any_hour_blocked(day, start, group_duration)) next   # ← blocked_slots
-        hours <- seq.int(start, start + group_duration - 1L)
-        if (!placement_ok_for_all_members(mt, day, hours, use_fac_avail = TRUE)) next
-        for (ri in sample(seq_len(nrow(candidate_rooms)))) {
-          room <- candidate_rooms[ri, ]
-          if (is_free_bits("R", room$room_id, day, hours)) {
-            choices[[length(choices) + 1L]] <-
-              list(day = day, start = start, hours = hours, room = room)
-            if (length(choices) >= max_choices) break
-          }
-        }
-        if (length(choices) >= max_choices) break
-      }
-      if (length(choices) >= max_choices) break
-    }
-
-    # ── Pass 2: drop faculty availability windows ───────────────────────────
-    if (!length(choices)) {
-      for (day in sample(day_names)) {
-        if (offering_day_blocked_by_any(mt$offering_id, day)) next
-        for (start in sample(seq.int(7L, 20L - group_duration))) {
-          if (any_hour_blocked(day, start, group_duration)) next  # ← blocked_slots
-          hours <- seq.int(start, start + group_duration - 1L)
-          if (!placement_ok_for_all_members(mt, day, hours, use_fac_avail = FALSE)) next
-          for (ri in sample(seq_len(nrow(candidate_rooms)))) {
-            room <- candidate_rooms[ri, ]
-            if (is_free_bits("R", room$room_id, day, hours)) {
-              choices[[length(choices) + 1L]] <-
-                list(day = day, start = start, hours = hours, room = room)
-              if (length(choices) >= max_choices) break
-            }
-          }
-          if (length(choices) >= max_choices) break
-        }
-        if (length(choices) >= max_choices) break
-      }
-    }
-
-    # ── Pass 3: drop lunch constraint, keep straight-hours hard ────────────
-    if (!length(choices)) {
-      for (day in sample(day_names)) {
-        if (offering_day_blocked_by_any(mt$offering_id, day)) next
-        for (start in sample(seq.int(7L, 20L - group_duration))) {
-          if (any_hour_blocked(day, start, group_duration)) next  # ← blocked_slots
-          hours <- seq.int(start, start + group_duration - 1L)
-          ok_sections <- all(vapply(mt$section_id, function(sid)
-            is_free_bits("S", sid, day, hours) &&
-              straight_ok_bits("S", sid, day, hours, 4L), logical(1)))
-          if (!ok_sections) next
-          if (!is_free_bits("F", fac_id, day, hours))         next
-          if (!straight_ok_bits("F", fac_id, day, hours, 4L)) next
-          for (ri in sample(seq_len(nrow(candidate_rooms)))) {
-            room <- candidate_rooms[ri, ]
-            if (is_free_bits("R", room$room_id, day, hours)) {
-              choices[[length(choices) + 1L]] <-
-                list(day = day, start = start, hours = hours, room = room)
-              if (length(choices) >= max_choices) break
-            }
-          }
-          if (length(choices) >= max_choices) break
-        }
-        if (length(choices) >= max_choices) break
-      }
-    }
-
-    if (!length(choices)) return(NULL)
-
-    # Pick the choice that minimises faculty+section span growth
-    choice_scores <- vapply(seq_along(choices), function(ci) {
-      ch <- choices[[ci]]
-      score_candidate_placement(mt, ch$day, ch$start, ch$start + group_duration)
-    }, integer(1))
-    best_score <- min(choice_scores)
-    best_idx   <- which(choice_scores == best_score)
-    if (length(best_idx) > 5L) best_idx <- sample(best_idx, 5L)
-    choice <- choices[[best_idx[sample.int(length(best_idx), 1L)]]]
-
-    # Commit reservation using bitset helpers
-    reserve_bits("F", fac_id, choice$day, choice$hours)
-    for (sid in mt$section_id) reserve_bits("S", sid, choice$day, choice$hours)
-    reserve_bits("R", choice$room$room_id, choice$day, choice$hours)
-    mark_offering_days(mt$offering_id, choice$day)
-
-    # Emit one row PER OFFERING so coverage (1 010 rows) is preserved exactly.
-    rows[[ui]] <- do.call(rbind, lapply(seq_len(nrow(mt)), function(k) {
-      data.frame(
-        offering_id   = mt$offering_id[k],
-        meeting_idx   = mt$meeting_idx[k],
-        course_code   = mt$course_code[k],
-        section_id    = mt$section_id[k],
-        faculty_id    = fac_id,
-        Dept          = dept,
-        day           = choice$day,
-        hour_start    = choice$start,
-        hour_end      = choice$start + group_duration,
-        duration      = group_duration,
-        room_id       = choice$room$room_id,
-        room_cap      = choice$room$capacity,
-        student_count = ifelse(!is.na(mt$student_count[k]),
-                               mt$student_count[k],
-                               section_size[[mt$section_id[k]]])
-      )
-    }))
-  }
-  do.call(rbind, rows)
-}
-
-# ─────────────────────────────────────────────────────────────────────────────
-# construct_schedule_from_preferences()
-#
-# THE SHARED DECODER used by both GA and ACO.
-#
-# Converts a task-preference vector (one preferred node_id per scheduling
-# task) into a complete, conflict-free schedule data frame.
-#
-# How it works per the client flow docs:
-#   1. For each (offering, meeting_idx) task in priority order:
-#       a. Try the preferred node first (first-choice placement).
-#       b. If the preferred node is already taken or conflicts with an
-#          existing placement, iterate through alternative nodes for the
-#          same task in decreasing weight order until one fits.
-#   2. Fitness-facing output is a DynamicGraph so calculate_fitness() can
-#      score it directly — same as GA/ACO used to do, but now driven by
-#      preferences instead of a random permutation.
-#
-# Arguments:
-#   preferences  — named integer vector: names are "offering_id::meeting_idx",
-#                  values are the preferred node_id for that task.
-#   nodes        — the full candidate nodes data frame from build_candidate_nodes().
-#   adjacency    — the full adjacency matrix.
-#   data         — the scheduling data list from read_tupc_data().
-#
-# Returns: a DynamicGraph with selected_ids populated, ready for
-#          calculate_fitness() or get_expanded_selected_nodes().
-# ─────────────────────────────────────────────────────────────────────────────
-construct_schedule_from_preferences <- function(preferences, nodes, adjacency, data) {
-  dg <- DynamicGraph$new(nodes, adjacency, data)
-
-  tasks <- make_r_schedule_tasks(data)
-
-  mg_map <- setNames(data$offerings$merge_group_id, data$offerings$offering_id)
-  unit_key_for <- function(oid, midx) {
-    mg <- mg_map[[as.character(oid)]]
-    base <- if (!is.null(mg) && !is.na(mg)) paste0("M|", mg) else paste0("O|", oid)
-    paste0(base, "::", midx)
-  }
-
-  node_unit_midx_key <- paste0(nodes$unit_key, "::", nodes$meeting_idx)
-
-  tasks$.unit_key_full <- mapply(unit_key_for,
-                                 tasks$offering_id, tasks$meeting_idx,
-                                 SIMPLIFY = TRUE)
-
-  # Pre-build pool lookup as a list keyed by unit_key_full — avoids
-  # O(n_tasks × n_nodes) string scan on every call.
-  pool_lookup <- split(seq_len(nrow(nodes)),
-                       node_unit_midx_key)
-
-  tasks$.n_candidates <- vapply(tasks$.unit_key_full,
-                                function(k) length(pool_lookup[[k]]),
-                                integer(1))
-  tasks$.priority <- tasks$duration * 10000L + tasks$.n_candidates
-  task_order      <- order(-tasks$.priority)
-  tasks_ordered   <- tasks[task_order, , drop = FALSE]
-
-  # Use environment for O(1) placed_unit_keys lookup instead of growing vector
-  placed_env <- new.env(parent = emptyenv())
-
-  node_wts <- nodes$base_weight
-
-  for (ti in seq_len(nrow(tasks_ordered))) {
-    t    <- tasks_ordered[ti, , drop = FALSE]
-    oid  <- t$offering_id
-    midx <- t$meeting_idx
-    uk   <- t$.unit_key_full
-
-    if (exists(uk, placed_env, inherits = FALSE)) next
-
-    pool_idx <- pool_lookup[[uk]]
-    if (is.null(pool_idx) || length(pool_idx) == 0L) next
-    pool_ids <- nodes$node_id[pool_idx]
-
-    pref_key     <- paste0(oid, "::", midx)
-    preferred_id <- preferences[pref_key]
-
-    if (!is.na(preferred_id) && preferred_id %in% pool_ids) {
-      alt_ids   <- pool_ids[pool_ids != preferred_id]
-      alt_wts   <- node_wts[match(alt_ids, nodes$node_id)]
-      alt_ids   <- alt_ids[order(-alt_wts)]
-      trial_ids <- c(preferred_id, alt_ids)
-    } else {
-      wts       <- node_wts[match(pool_ids, nodes$node_id)]
-      trial_ids <- pool_ids[order(-wts)]
-    }
-
-    for (nid in trial_ids) {
-      if (!dg$active_mask[nid]) next
-      if (dg$select_node(nid)) {
-        assign(uk, TRUE, placed_env)
-        break
-      }
-    }
-  }
-
-  dg
-}
-
-# ── Helper to build preferences from a node-per-task vector for fitness eval ─
-# Evaluates a chromosome (named integer vector: task_key → node_id) by
-# running the preference decoder and returning calculate_fitness().
-fitness_from_preferences <- function(preferences, nodes, adjacency, data) {
-  dg  <- construct_schedule_from_preferences(preferences, nodes, adjacency, data)
-  fit <- calculate_fitness(dg, data)
-  list(F = fit$F, dg = dg, fit = fit)
-}
-
-build_verified_r_schedule <- function(data, seed = 20260915L, max_attempts = 200L,
-                                      max_choices = 100L) {
-  # Pre-flight: surface structural infeasibilities before burning 200 attempts.
-  problems <- preflight_room_feasibility(data)
-  if (length(problems)) {
-    message("  [repair] Pre-flight warnings (", length(problems), "):")
-    for (p in problems) message("    - ", p)
-  }
-
-  # Hard constraint rules that must be zero for a schedule to be accepted.
-  # room_capacity (56-student cap) is reported but treated as soft during
-  # repair: oversize sections come from the source data and cannot be fixed
-  # by rescheduling.  Blocking on it would cause all 200 attempts to fail.
-  # faculty_availability and workload rules are also excluded for the same
-  # reason — they depend on FacultyTime windows that may be over-restrictive.
-  # faculty_course_qualification is likewise excluded: faculty is fixed per
-  # offering at load time, so rescheduling cannot repair qualification gaps;
-  # they are reported in the Faculty_Course_Gaps export sheet instead.
-  hard_rules <- c("coverage", "end_by_20", "department_room",
-                  "room_overlap",
-                  "faculty_overlap", "section_overlap",
-                  "faculty_lunch", "section_lunch",
-                  "section_straight_hours", "faculty_straight_hours",
-                  "merged_class_coherence", "merged_class_capacity",
-                  "split_meetings_different_days")
-
-  null_count      <- 0L
-  best_schedule   <- NULL
-  best_violations <- Inf
-
-  for (attempt in seq_len(max_attempts)) {
-    schedule <- construct_verified_r_schedule(data, seed + attempt - 1L,
-                                              max_choices = max_choices)
-    if (is.null(schedule)) {
-      null_count <- null_count + 1L
-      if (null_count <= 5L || null_count %% 20L == 0L)
-        message("  [repair] attempt ", attempt, ": construct returned NULL (",
-                null_count, " so far)")
-      next
-    }
-    verification <- validate_r_schedule(schedule, data)
-    hard_viols   <- sum(verification$violations[verification$rule %in% hard_rules])
-    total_viols  <- sum(verification$violations)
-
-    if (hard_viols == 0L) {
-      message("  [repair] attempt ", attempt,
-              ": SUCCESS — zero hard-constraint violations (total violations=",
-              total_viols, ").")
-      return(schedule)
-    }
-
-    if (total_viols < best_violations) {
-      best_violations <- total_viols
-      best_schedule   <- schedule
-    }
-
-    failed_rules <- verification$rule[verification$violations != 0L]
-    failed_vals  <- verification$violations[verification$violations != 0L]
-    message("  [repair] attempt ", attempt, ": hard=", hard_viols,
-            " total=", total_viols, " — ",
-            paste(paste0(failed_rules, "(", failed_vals, ")"), collapse = ", "))
-  }
-
-  if (!is.null(best_schedule)) {
-    message("  [repair] WARNING: returning best schedule found (",
-            best_violations, " total violations) after ", max_attempts, " attempts.")
-    return(best_schedule)
-  }
-  stop("No schedule could be constructed after ", max_attempts, " attempts.")
-}
-
-# ─────────────────────────────────────────────────────────────────────────────
-# build_detailed_verification()
-#
-# Produces a single flat data frame that becomes the
-# "Constraint_Verification_Detail" sheet.  Each constraint block has:
-#   • A HEADER row  (Rule / Group | Status / Value | Detail 1–4 | Note)
-#   • Column-header row describing the columns for that block
-#   • One data row per offending entity
-#   • A blank separator row
-# Rules with zero violations get a single "✓ No violations" row.
-# ─────────────────────────────────────────────────────────────────────────────
-build_detailed_verification <- function(schedule, data, verification) {
-
-  days_order <- c("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")
-
-  fmt_h <- function(h) {
-    suffix <- ifelse(h < 12L, "AM", "PM")
-    hh     <- h %% 12L; hh[hh == 0L] <- 12L
-    sprintf("%02d:00 %s", hh, suffix)
-  }
-
-  row7 <- function(r1="", r2="", r3="", r4="", r5="", r6="", r7="")
-    data.frame(`Rule / Group`    = r1,
-               `Status / Value`  = r2,
-               `Detail 1`        = r3,
-               `Detail 2`        = r4,
-               `Detail 3`        = r5,
-               `Detail 4`        = r6,
-               `Note`            = r7,
-               check.names       = FALSE,
-               stringsAsFactors  = FALSE)
-
-  header_row <- function(rule_label, n_viol) {
-    status <- if (n_viol == 0L) "PASS — 0 violations" else
-      sprintf("FAIL — %d violation(s)", n_viol)
-    row7(rule_label, status)
-  }
-  blank_row  <- function() row7()
-  ok_row     <- function() row7("", "\u2713 No violations")
-  col_row    <- function(r1="", r2="", r3="", r4="", r5="", r6="", r7="")
-    row7(r1, r2, r3, r4, r5, r6, r7)
-
-  viol_count <- function(rule_name)
-    verification$violations[verification$rule == rule_name]
-
-  blocks <- list()
-
-  fi <- as.data.frame(data$faculty)
-  fi$faculty_id <- as.character(fi$faculty_id)
-  fi$category   <- as.character(fi$category_label)
-
-  ft      <- data$raw_data$faculty_time
-  ft_key  <- paste(ft$Faculty, ft$Day, sep = "|")
-  fac_num_map <- setNames(fi$Faculty, fi$faculty_id)
-
-  mg_map      <- setNames(data$offerings$merge_group_id, data$offerings$offering_id)
-  mg_slot_key <- ifelse(
-    is.na(mg_map[as.character(schedule$offering_id)]),
-    paste0("O|", schedule$offering_id, "|", schedule$meeting_idx),
-    paste0("M|", mg_map[as.character(schedule$offering_id)], "|", schedule$meeting_idx))
-  sched_dedup <- schedule[!duplicated(mg_slot_key), , drop = FALSE]
-  schedule$mg_key <- mg_slot_key
-
-  # ── 1. coverage ─────────────────────────────────────────────────────────────
-  n <- viol_count("coverage")
-  blocks[[length(blocks)+1L]] <- header_row("coverage", n)
-  if (n == 0L) { blocks[[length(blocks)+1L]] <- ok_row() } else {
-    expected_keys <- paste(
-      rep(data$offerings$offering_id, lengths(data$offerings$meeting_patterns)),
-      unlist(lapply(data$offerings$meeting_patterns, seq_along)), sep="|")
-    actual_keys  <- paste(schedule$offering_id, schedule$meeting_idx, sep="|")
-    missing_keys <- expected_keys[!(expected_keys %in% actual_keys)]
-    extra_keys   <- actual_keys[!(actual_keys %in% expected_keys)]
-    dup_keys     <- actual_keys[duplicated(actual_keys)]
-    if (length(missing_keys)) {
-      blocks[[length(blocks)+1L]] <- row7("Offering|Meeting","Issue","Course","Section")
-      for (k in unique(missing_keys)) {
-        p   <- strsplit(k, "|", fixed=TRUE)[[1L]]
-        off <- data$offerings[data$offerings$offering_id == as.integer(p[1L]), , drop=FALSE]
-        blocks[[length(blocks)+1L]] <- row7(k,"Missing from schedule",
-          if(nrow(off)) as.character(off$course_code[1L]) else "",
-          if(nrow(off)) as.character(off$section_id[1L])  else "")
-      }
-    }
-    if (length(extra_keys))
-      blocks[[length(blocks)+1L]] <- row7(paste(unique(extra_keys),collapse="; "),"Extra (not in offerings)")
-    if (length(dup_keys))
-      blocks[[length(blocks)+1L]] <- row7(paste(unique(dup_keys),collapse="; "),"Duplicated meeting key")
-  }
-  blocks[[length(blocks)+1L]] <- blank_row()
-
-  # ── 2. end_by_20 ────────────────────────────────────────────────────────────
-  n <- viol_count("end_by_20")
-  blocks[[length(blocks)+1L]] <- header_row("end_by_20  (classes must end by 20:00)", n)
-  if (n == 0L) { blocks[[length(blocks)+1L]] <- ok_row() } else {
-    late <- schedule[schedule$hour_end > 20L, , drop=FALSE]
-    blocks[[length(blocks)+1L]] <- row7("Offering","Section","Faculty","Day","End Time")
-    for (i in seq_len(nrow(late)))
-      blocks[[length(blocks)+1L]] <- row7(
-        as.character(late$offering_id[i]), late$section_id[i],
-        late$faculty_id[i], late$day[i], fmt_h(late$hour_end[i]))
-  }
-  blocks[[length(blocks)+1L]] <- blank_row()
-
-  # ── 3. department_room ──────────────────────────────────────────────────────
-  n <- viol_count("department_room")
-  blocks[[length(blocks)+1L]] <- header_row(
-    "department_room  (room must belong to the offering's department)", n)
-  if (n == 0L) { blocks[[length(blocks)+1L]] <- ok_row() } else {
-    room_dept <- data$rooms$Dept[match(schedule$room_id, data$rooms$room_id)]
-    bad       <- which(schedule$Dept != room_dept)
-    blocks[[length(blocks)+1L]] <- row7("Offering","Section","Offering Dept","Room","Room Dept")
-    for (i in bad)
-      blocks[[length(blocks)+1L]] <- row7(
-        as.character(schedule$offering_id[i]), schedule$section_id[i],
-        as.character(schedule$Dept[i]), schedule$room_id[i],
-        as.character(room_dept[i]))
-  }
-  blocks[[length(blocks)+1L]] <- blank_row()
-
-  # ── 4. room_capacity ────────────────────────────────────────────────────────
-  n <- viol_count("room_capacity")
-  blocks[[length(blocks)+1L]] <- header_row(
-    "room_capacity  (solo section student_count must be \u2264 56)", n)
-  if (n == 0L) { blocks[[length(blocks)+1L]] <- ok_row() } else {
-    solo_mask <- is.na(mg_map[as.character(schedule$offering_id)])
-    bad_rows  <- schedule[solo_mask & !is.na(schedule$student_count) &
-                            schedule$student_count > 56L, , drop=FALSE]
-    bad_rows  <- bad_rows[!duplicated(bad_rows$section_id), , drop=FALSE]
-    blocks[[length(blocks)+1L]] <- row7("Section","Course","Student Count","Cap","Excess","Root Cause")
-    for (i in seq_len(nrow(bad_rows)))
-      blocks[[length(blocks)+1L]] <- row7(
-        bad_rows$section_id[i], bad_rows$course_code[i],
-        as.character(bad_rows$student_count[i]), "56",
-        paste0("+", bad_rows$student_count[i]-56L),
-        "Source data: section headcount exceeds cap in Scheduling.xlsx")
-  }
-  blocks[[length(blocks)+1L]] <- blank_row()
-
-  # ── 5–7. overlap ────────────────────────────────────────────────────────────
-  for (or in list(
-    list(rule="room_overlap",    id="room_id",    label="Room",    dedup=TRUE),
-    list(rule="faculty_overlap", id="faculty_id", label="Faculty", dedup=TRUE),
-    list(rule="section_overlap", id="section_id", label="Section", dedup=FALSE)
-  )) {
-    n <- viol_count(or$rule)
-    blocks[[length(blocks)+1L]] <- header_row(
-      paste0(or$rule, "  (no two classes may share the same ",
-             tolower(or$label), " at overlapping times)"), n)
-    if (n == 0L) { blocks[[length(blocks)+1L]] <- ok_row() } else {
-      view <- if (or$dedup) sched_dedup else schedule
-      gk   <- paste(view[[or$id]], view$day, sep="|")
-      s    <- view$hour_start; e <- view$hour_end
-      blocks[[length(blocks)+1L]] <- row7(or$label,"Day","Slot A","Slot B","Offerings")
-      for (k in unique(gk)) {
-        idx <- which(gk == k); if (length(idx) < 2L) next
-        ord <- order(s[idx]); si <- s[idx[ord]]; ei <- e[idx[ord]]
-        rows_k <- view[idx[ord], , drop=FALSE]
-        max_end <- ei[1L]
-        for (ii in 2L:length(si)) {
-          if (si[ii] < max_end) {
-            p <- strsplit(k, "|", fixed=TRUE)[[1L]]
-            blocks[[length(blocks)+1L]] <- row7(
-              p[1L], p[2L],
-              paste0(fmt_h(si[ii-1L]),"–",fmt_h(ei[ii-1L])),
-              paste0(fmt_h(si[ii]),   "–",fmt_h(ei[ii])),
-              paste(rows_k$offering_id[c(ii-1L,ii)], collapse=" / "))
-          }
-          if (ei[ii] > max_end) max_end <- ei[ii]
-        }
-      }
-    }
-    blocks[[length(blocks)+1L]] <- blank_row()
-  }
-
-  # ── 8–9. lunch ──────────────────────────────────────────────────────────────
-  for (lr in list(
-    list(rule="faculty_lunch", id="faculty_id", label="Faculty"),
-    list(rule="section_lunch", id="section_id", label="Section")
-  )) {
-    n <- viol_count(lr$rule)
-    blocks[[length(blocks)+1L]] <- header_row(
-      paste0(lr$rule, "  (at least one of 10:00, 11:00, 12:00 must remain free)"), n)
-    if (n == 0L) { blocks[[length(blocks)+1L]] <- ok_row() } else {
-      gk <- paste(schedule[[lr$id]], schedule$day, sep="|")
-      s  <- schedule$hour_start; e <- schedule$hour_end
-      blocks[[length(blocks)+1L]] <- row7(lr$label,"Day","10:00 covered?","11:00 covered?","12:00 covered?")
-      for (k in unique(gk)) {
-        idx <- which(gk == k); si <- s[idx]; ei <- e[idx]
-        if (any(si<=10L&ei>10L) && any(si<=11L&ei>11L) && any(si<=12L&ei>12L)) {
-          p <- strsplit(k, "|", fixed=TRUE)[[1L]]
-          blocks[[length(blocks)+1L]] <- row7(p[1L], p[2L], "Yes", "Yes", "Yes")
-        }
-      }
-    }
-    blocks[[length(blocks)+1L]] <- blank_row()
-  }
-
-  # ── 10–11. straight hours ───────────────────────────────────────────────────
-  for (shr in list(
-    list(rule="section_straight_hours", id="section_id", label="Section"),
-    list(rule="faculty_straight_hours", id="faculty_id", label="Faculty")
-  )) {
-    n <- viol_count(shr$rule)
-    blocks[[length(blocks)+1L]] <- header_row(
-      paste0(shr$rule, "  (max 4 consecutive teaching hours per day)"), n)
-    if (n == 0L) { blocks[[length(blocks)+1L]] <- ok_row() } else {
-      gk  <- paste(schedule[[shr$id]], schedule$day, sep="|")
-      s   <- schedule$hour_start; dur <- schedule$hour_end - s
-      blocks[[length(blocks)+1L]] <- row7(shr$label,"Day","Block Start","Block Length","Excess Hours")
-      for (k in unique(gk)) {
-        idx <- which(gk == k); if (!length(idx)) next
-        all_hrs <- sort(unique(unlist(mapply(
-          function(st,d) seq.int(st, st+d-1L), s[idx], dur[idx], SIMPLIFY=FALSE))))
-        if (length(all_hrs) <= 4L) next
-        r  <- rle(diff(all_hrs)); rs <- cumsum(c(1L, r$lengths))
-        for (ri in seq_along(r$lengths)) {
-          if (r$values[ri] != 1L) next
-          bl <- r$lengths[ri] + 1L
-          if (bl > 4L) {
-            p <- strsplit(k, "|", fixed=TRUE)[[1L]]
-            blocks[[length(blocks)+1L]] <- row7(
-              p[1L], p[2L], fmt_h(all_hrs[rs[ri]]),
-              paste0(bl," hrs"), paste0("+",bl-4L," hrs over limit"))
-          }
-        }
-      }
-    }
-    blocks[[length(blocks)+1L]] <- blank_row()
-  }
-
-  # ── 12. merged_class_coherence ──────────────────────────────────────────────
-  n <- viol_count("merged_class_coherence")
-  blocks[[length(blocks)+1L]] <- header_row(
-    "merged_class_coherence  (all rows in a merge group must share faculty/day/time/room)", n)
-  if (n == 0L) { blocks[[length(blocks)+1L]] <- ok_row() } else {
-    blocks[[length(blocks)+1L]] <- row7("Merge Group Key","Offerings","Issue")
-    for (k in unique(schedule$mg_key)) {
-      mem <- schedule[schedule$mg_key == k, , drop=FALSE]; if (nrow(mem)<=1L) next
-      iss <- character(0)
-      if (length(unique(mem$faculty_id))>1L) iss <- c(iss,"different faculty")
-      if (length(unique(mem$day))       >1L) iss <- c(iss,"different day")
-      if (length(unique(mem$hour_start))>1L) iss <- c(iss,"different start time")
-      if (length(unique(mem$hour_end))  >1L) iss <- c(iss,"different end time")
-      if (length(unique(mem$room_id))   >1L) iss <- c(iss,"different room")
-      if (length(iss))
-        blocks[[length(blocks)+1L]] <- row7(
-          k, paste(mem$offering_id, collapse=", "), paste(iss, collapse="; "))
-    }
-  }
-  blocks[[length(blocks)+1L]] <- blank_row()
-
-  # ── 13. merged_class_capacity ───────────────────────────────────────────────
-  n <- viol_count("merged_class_capacity")
-  blocks[[length(blocks)+1L]] <- header_row(
-    "merged_class_capacity  (merged group total students must be \u2264 56 AND \u2264 room capacity)", n)
-  if (n == 0L) { blocks[[length(blocks)+1L]] <- ok_row() } else {
-    blocks[[length(blocks)+1L]] <- row7("Merge Group Key","Offerings","Total Students","Room Cap","Issue")
-    for (k in unique(schedule$mg_key)) {
-      mem <- schedule[schedule$mg_key == k, , drop=FALSE]; if (nrow(mem)<=1L) next
-      ts  <- sum(mem$student_count); cap <- unique(mem$room_cap)[1L]
-      iss <- character(0)
-      if (ts > 56L)   iss <- c(iss, sprintf("exceeds 56-student cap (+%d)", ts-56L))
-      if (ts > cap)   iss <- c(iss, sprintf("exceeds room capacity %d (+%d)", cap, ts-cap))
-      if (length(iss))
-        blocks[[length(blocks)+1L]] <- row7(
-          k, paste(mem$offering_id,collapse=", "),
-          as.character(ts), as.character(cap), paste(iss,collapse="; "))
-    }
-  }
-  blocks[[length(blocks)+1L]] <- blank_row()
-
-  # ── 14. faculty_availability ────────────────────────────────────────────────
-  n <- viol_count("faculty_availability")
-  blocks[[length(blocks)+1L]] <- header_row(
-    "faculty_availability  (class must fall within faculty's declared time window)", n)
-  if (n == 0L) { blocks[[length(blocks)+1L]] <- ok_row() } else {
-    blocks[[length(blocks)+1L]] <- row7(
-      "Faculty","Category","Day","Class Time","Declared Window","Root Cause")
-    bad_rows <- sched_dedup[vapply(seq_len(nrow(sched_dedup)), function(i) {
-      fnum <- fac_num_map[sched_dedup$faculty_id[i]]
-      if (is.na(fnum)) return(FALSE)
-      dn  <- match(sched_dedup$day[i], days_order)
-      key <- paste(fnum, dn, sep="|")
-      win <- ft[ft_key == key, , drop=FALSE]
-      if (!nrow(win)) return(FALSE)
-      hs <- sched_dedup$hour_start[i]; he <- sched_dedup$hour_end[i]
-      !any(hs >= win$Time_from & he <= win$Time_to)
-    }, logical(1)), , drop=FALSE]
-    for (i in seq_len(nrow(bad_rows))) {
-      fid  <- bad_rows$faculty_id[i]
-      fnum <- fac_num_map[fid]
-      dn   <- match(bad_rows$day[i], days_order)
-      key  <- paste(fnum, dn, sep="|")
-      win  <- ft[ft_key == key, , drop=FALSE]
-      win_str <- if (nrow(win))
-        paste(paste0(fmt_h(win$Time_from),"–",fmt_h(win$Time_to)), collapse=", ")
-      else "No window declared"
-      fi_row <- fi[fi$faculty_id == fid, , drop=FALSE]
-      blocks[[length(blocks)+1L]] <- row7(
-        fid,
-        if (nrow(fi_row)) fi_row$category[1L] else "",
-        bad_rows$day[i],
-        paste0(fmt_h(bad_rows$hour_start[i]),"–",fmt_h(bad_rows$hour_end[i])),
-        win_str,
-        "Placed outside window by repair (insufficient window for course load)")
-    }
-  }
-  blocks[[length(blocks)+1L]] <- blank_row()
-
-  # ── 15. split_meetings_different_days ───────────────────────────────────────
-  n <- viol_count("split_meetings_different_days")
-  blocks[[length(blocks)+1L]] <- header_row(
-    "split_meetings_different_days  (meetings of same offering must be on different days)", n)
-  if (n == 0L) { blocks[[length(blocks)+1L]] <- ok_row() } else {
-    blocks[[length(blocks)+1L]] <- row7("Offering","Course","Section","Days Scheduled","Repeated Day")
-    for (oid in unique(schedule$offering_id)) {
-      rows <- schedule[schedule$offering_id == oid, , drop=FALSE]
-      dups <- rows$day[duplicated(rows$day)]
-      if (length(dups))
-        blocks[[length(blocks)+1L]] <- row7(
-          as.character(oid), rows$course_code[1L], rows$section_id[1L],
-          paste(rows$day, collapse=", "), paste(unique(dups), collapse=", "))
-    }
-  }
-  blocks[[length(blocks)+1L]] <- blank_row()
-
-  # ── 16–18. faculty workload ──────────────────────────────────────────────────
-  rules_summary <- faculty_schedule_rule_summary(schedule, data)
-
-  n <- viol_count("faculty_minimum_teaching_hours")
-  blocks[[length(blocks)+1L]] <- header_row(
-    "faculty_minimum_teaching_hours  (actual hours must meet the FTE floor)", n)
-  if (n == 0L) { blocks[[length(blocks)+1L]] <- ok_row() } else {
-    bad <- rules_summary[rules_summary$teaching_hours < rules_summary$FTE, , drop=FALSE]
-    blocks[[length(blocks)+1L]] <- row7(
-      "Faculty","Classification","FTE (minimum)","Actual Hours","Shortfall","Root Cause")
-    for (i in seq_len(nrow(bad)))
-      blocks[[length(blocks)+1L]] <- row7(
-        as.character(bad$faculty_id[i]), bad$classification[i],
-        paste0(bad$FTE[i]," hrs"), paste0(bad$teaching_hours[i]," hrs"),
-        paste0(bad$teaching_hours[i]-bad$FTE[i]," hrs"),
-        "Not enough courses assigned in FacultyCourse (source data issue)")
-  }
-  blocks[[length(blocks)+1L]] <- blank_row()
-
-  n <- viol_count("faculty_overtime_limit")
-  blocks[[length(blocks)+1L]] <- header_row(
-    "faculty_overtime_limit  (FTE + overtime must not exceed category limit)", n)
-  if (n == 0L) { blocks[[length(blocks)+1L]] <- ok_row() } else {
-    bad <- rules_summary[rules_summary$overtime > rules_summary$max_overtime, , drop=FALSE]
-    blocks[[length(blocks)+1L]] <- row7(
-      "Faculty","Classification","FTE","Max Workload","Actual Hours","Excess")
-    for (i in seq_len(nrow(bad)))
-      blocks[[length(blocks)+1L]] <- row7(
-        as.character(bad$faculty_id[i]), bad$classification[i],
-        paste0(bad$FTE[i]," hrs"),
-        paste0(bad$FTE[i]+bad$max_overtime[i]," hrs"),
-        paste0(bad$teaching_hours[i]," hrs"),
-        paste0("+",bad$overtime[i]-bad$max_overtime[i]," hrs — too many courses assigned in FacultyCourse"))
-  }
-  blocks[[length(blocks)+1L]] <- blank_row()
-
-  n <- viol_count("faculty_total_waiting_time")
-  blocks[[length(blocks)+1L]] <- header_row(
-    "faculty_total_waiting_time  (total idle gaps between classes per week must not exceed limit)", n)
-  if (n == 0L) { blocks[[length(blocks)+1L]] <- ok_row() } else {
-    bad <- rules_summary[!is.na(rules_summary$max_waiting_time) &
-                           rules_summary$total_waiting_time > rules_summary$max_waiting_time, , drop=FALSE]
-    blocks[[length(blocks)+1L]] <- row7(
-      "Faculty","Classification","Max Waiting Time","Actual Waiting Time","Excess")
-    for (i in seq_len(nrow(bad)))
-      blocks[[length(blocks)+1L]] <- row7(
-        as.character(bad$faculty_id[i]), bad$classification[i],
-        paste0(bad$max_waiting_time[i]," hrs"),
-        paste0(bad$total_waiting_time[i]," hrs"),
-        paste0("+",bad$total_waiting_time[i]-bad$max_waiting_time[i]," hrs over limit"))
-  }
-  blocks[[length(blocks)+1L]] <- blank_row()
-
-  # ── 19. faculty_course_qualification ───────────────────────────────────────
-  n <- viol_count("faculty_course_qualification")
-  blocks[[length(blocks)+1L]] <- header_row(
-    "faculty_course_qualification  (assigned faculty must be listed in FacultyCourse for that course)", n)
-  if (n == 0L) { blocks[[length(blocks)+1L]] <- ok_row() } else {
-    blocks[[length(blocks)+1L]] <- row7(
-      "Course","Faculty","Meetings","Listed Faculty for Course","Source","Root Cause")
-    fc_pairs2 <- if (!is.null(data$raw_data$faculty_course))
-      paste(data$raw_data$faculty_course$Course,
-            data$raw_data$faculty_course$Faculty, sep = "|") else character(0)
-    if (all(c("course_num","faculty_num") %in% names(data$offerings))) {
-      off_course2 <- setNames(data$offerings$course_num, data$offerings$offering_id)
-      off_fac2    <- setNames(data$offerings$faculty_num, data$offerings$offering_id)
-      pk <- paste(off_course2[as.character(schedule$offering_id)],
-                  off_fac2[as.character(schedule$offering_id)], sep = "|")
-      bad_mask <- !is.na(pk) & !(pk %in% fc_pairs2)
-      if (any(bad_mask)) {
-        agg <- table(pk[bad_mask])
-        for (key in names(agg)) {
-          cn <- as.integer(sub("\\|.*$", "", key))
-          fn <- as.integer(sub("^.*\\|", "", key))
-          listed <- if (!is.null(data$raw_data$faculty_course))
-            paste(sort(unique(data$raw_data$faculty_course$Faculty[
-              data$raw_data$faculty_course$Course == cn])), collapse = ", ")
-          else "(FacultyCourse unavailable)"
-          blocks[[length(blocks)+1L]] <- row7(
-            sprintf("C%04d", cn), sprintf("FAC%03d", fn), as.character(agg[[key]]),
-            if (nzchar(listed)) listed else "(none — course missing from FacultyCourse)",
-            "Scheduling.xlsx",
-            if (nzchar(listed)) "Faculty not listed for course (fix FacultyCourse data)"
-            else "No FacultyCourse entry for course; assigned from department eligibility pool")
-        }
-      }
-    }
-  }
-  blocks[[length(blocks)+1L]] <- blank_row()
-
-  do.call(rbind, blocks)
-}
-
-# ── Faculty-course gap reporting ─────────────────────────────────────────────
-# One sheet shared by every export path.  It lists (a) schedule rows whose
-# assigned faculty is not qualified for the course per FacultyCourse, and
-# (b) courses that had no FacultyCourse entry at all and were assigned from
-# the department eligibility pool by 01_data_loader.R.  Empty sheet means the
-# assignment fully respects FacultyCourse.
-build_faculty_course_gaps_sheet <- function(schedule, data) {
-  empty <- data.frame(Course = character(), Faculty = character(),
-                      Meetings = integer(), Reason = character())
-  out <- empty
-  fc_raw <- if (!is.null(data$raw_data) && !is.null(data$raw_data$faculty_course))
-    data$raw_data$faculty_course else NULL
-  if (!is.null(fc_raw) && nrow(schedule) > 0L &&
-      all(c("course_num", "faculty_num") %in% names(data$offerings))) {
-    off_course <- data$offerings$course_num[match(schedule$offering_id,
-                                                  data$offerings$offering_id)]
-    off_facnum <- data$offerings$faculty_num[match(schedule$offering_id,
-                                                   data$offerings$offering_id)]
-    fc_pairs  <- paste(fc_raw$Course, fc_raw$Faculty, sep = "|")
-    pair_keys <- paste(off_course, off_facnum, sep = "|")
-    bad <- !is.na(pair_keys) & !(pair_keys %in% fc_pairs)
-    if (any(bad)) {
-      tab <- table(pair_keys[bad])
-      keys <- names(tab)
-      cs <- as.integer(sub("\\|.*$", "", keys))
-      fs <- as.integer(sub("^.*\\|", "", keys))
-      out <- rbind(out, data.frame(
-        Course   = as.character(cs),
-        Faculty = sprintf("FAC%03d", fs),
-        Meetings = as.integer(tab),
-        Reason = "Faculty not listed for this course in FacultyCourse (source data gap)",
-        stringsAsFactors = FALSE))
-    }
-  }
-  gaps <- if (!is.null(data$faculty_assignment_gaps)) data$faculty_assignment_gaps else NULL
-  if (!is.null(gaps) && nrow(gaps)) {
-    out <- rbind(out, data.frame(
-      Course   = as.character(gaps$course_num),
-      Faculty  = paste0("Pool: FAC", gsub(", *", ", FAC", gaps$assigned_faculty)),
-      Meetings = as.integer(gaps$offerings),
-      Reason   = gaps$reason,
-      stringsAsFactors = FALSE))
-  }
-  if (nrow(out) == 0L) {
-    out <- data.frame(Course = "n/a", Faculty = "n/a", Meetings = 0L,
-                      Reason = "No faculty-course qualification gaps: every assigned faculty is listed in FacultyCourse.",
-                      stringsAsFactors = FALSE)
-  }
-  out
-}
-
-export_r_algorithm_result <- function(result, data, output_file, algorithm) {
-  # ── Export the algorithm's own result ────────────────────────────────────
-  # Repair is now integrated inside the algorithm loops (GA: evaluate_chromosome,
-  # ACO: ant construction loop).  By the time this function is called, the
-  # schedule in result$schedule is already the helper-built, repaired output.
-  # SA follows its own flow: no repair inside the loop; returns best DG result.
-  #
-  # This function formats, validates, and writes the Excel output.
-  # r_scheduler_export_helpers.R is the shared backend — no algorithm-specific
-  # logic lives here.
-  if (!requireNamespace("writexl", quietly = TRUE))
-    stop("writexl is required for Excel export.")
-  dir.create(dirname(output_file), showWarnings = FALSE, recursive = TRUE)
-
-  schedule     <- format_schedule_for_export(result$schedule, data)
-  verification <- validate_r_schedule(schedule, data)
-  n_expected   <- sum(vapply(data$offerings$meeting_patterns, length, integer(1)))
-  missing      <- max(0L, n_expected - nrow(schedule))
-
-  hard_rules <- c("coverage", "end_by_20", "department_room",
-                  "room_overlap", "faculty_overlap", "section_overlap",
-                  "faculty_lunch", "section_lunch",
-                  "section_straight_hours", "faculty_straight_hours",
-                  "merged_class_coherence", "merged_class_capacity",
-                  "split_meetings_different_days")
-  # faculty_course_qualification is intentionally NOT a hard gate here: it is
-  # a source-data condition (faculty fixed per offering at load time) that
-  # rescheduling cannot repair.  It is reported below and in the
-  # Faculty_Course_Gaps sheet so it can never silently read as "0 violations".
-  hard_viols   <- sum(verification$violations[verification$rule %in% hard_rules])
-  fc_qual_n    <- if ("faculty_course_qualification" %in% verification$rule)
-    verification$violations[verification$rule == "faculty_course_qualification"] else 0L
-  total_viols  <- sum(verification$violations)
-
-  if (missing != 0L || hard_viols != 0L || fc_qual_n != 0L) {
-    message(sprintf(
-      "  [%s export] WARNING: exported schedule has missing=%d, hard violations=%d, faculty-course qualification violations=%d — inspect Unscheduled, Constraint_Verification and Faculty_Course_Gaps sheets.",
-      algorithm, missing, hard_viols, fc_qual_n))
-  }
-
+export_r_algorithm_result <- function(result, G, data, output_file) {
+  alg <- result$algorithm
+  s <- format_schedule_for_export(schedule_table(result$state, G, data))
+  fit <- calculate_fitness(s, data)                # score of exactly the exported rows
+  if (is_complete(result$state, G) && abs(fit$F - result$fitness) > 1e-6)
+    stop(alg, ": search fitness and exported fitness differ.")
+  found <- find_violations(s, data); check <- validate_r_schedule(s, data, found)
+  nodes <- transform(s, node_id = paste0(offering_id, "-", meeting_idx))
+  A <- build_adjacency_matrix(nodes, data)
+  clique <- all(A[upper.tri(A)] == 1L)
+  sample_n <- seq_len(min(60L, nrow(A)))
+  irr <- enroll_irregular_students(s, data)
+  need <- sum(lengths(lapply(data$offerings$meeting_patterns, unlist)))
+  hard <- sum(check$violations[check$type == "Hard"]); load <- faculty_schedule_rule_summary(s[!duplicated(paste(s$faculty_id, s$day, s$hour_start)), ], data)
+  over <- sum(pmax(0, load$overtime - load$standard_limit))
+  gaps <- data$faculty_assignment_gaps
+  if (is.null(gaps) || !nrow(gaps)) gaps <- data.frame(Status = "Every course has qualified faculty in FacultyCourse.")
   metrics <- data.frame(
-    Metric = c(
-      "Schedule Source",
-      paste0(algorithm, " Search Time (seconds)"),
-      paste0("Final ", algorithm, " Fitness / Energy Score"),
-      "Total Scheduled Meetings",
-      "Total Unscheduled Meetings",
-      "Hard Constraint Violations",
-      "Faculty-Course Qualification Violations",
-      "Total Constraint Violations",
-      "Fitness Score Scope"
-    ),
-    Value = c(
-      paste0(algorithm, " integrated decoder (construct + repair inside search loop)"),
-      result$time_sec,
-      result$fitness,
-      nrow(schedule),
-      missing,
-      hard_viols,
-      fc_qual_n,
-      total_viols,
-      if (isTRUE(result$repair_used))
-        "Metaheuristic search score; final schedule placements were completed by constraint-first repair (score does not re-measure the exported schedule)"
-      else "Metaheuristic search score of the exported schedule"
-    ),
-    stringsAsFactors = FALSE
-  )
-
-  detail_cv <- tryCatch(
-    build_detailed_verification(schedule, data, verification),
-    error = function(e) {
-      message("  [detail CV] Could not build detailed sheet: ", conditionMessage(e))
-      data.frame(`Rule / Group`   = "Error building detail sheet",
-                 `Status / Value` = conditionMessage(e),
-                 check.names = FALSE)
-    }
-  )
-
-  sheets <- list(
-    Schedule                       = schedule,
-    Constraint_Verification        = verification,
-    Constraint_Verification_Detail = detail_cv,
-    Faculty_Course_Gaps            = build_faculty_course_gaps_sheet(schedule, data),
-    Unscheduled                    = data.frame(unscheduled_meetings = missing),
-    Coverage                       = data.frame(
-      Status   = c("Scheduled", "Unscheduled"),
-      Meetings = c(nrow(schedule), missing)
-    )
-  )
-  sheets[[paste0(algorithm, "_Metrics")]] <- metrics
-
-  writexl::write_xlsx(sheets, output_file)
-  cat(sprintf(
-    "%s: time=%.1fs  fitness=%.2f  scheduled=%d/%d  hard_violations=%d  faculty_course_violations=%d  total_violations=%d\n",
-    algorithm, result$time_sec, result$fitness,
-    nrow(schedule), n_expected, hard_viols, fc_qual_n, total_viols
-  ))
-  invisible(verification)
-}
-
-export_r_algorithm_result_with_repair <- function(result, data, output_file, algorithm) {
-  # ── Explicit repair export ─────────────────────────────────────────────────
-  # Used by standalone repair scripts (10_direct_verified_schedule.R) or when
-  # the caller deliberately wants the constraint-first repair fallback.
-  # NOT called by ga_scheduler.R / aco_scheduler.R / sa_scheduler.R — those
-  # use export_r_algorithm_result() to preserve algorithm comparison integrity.
-  if (!requireNamespace("writexl", quietly = TRUE))
-    stop("writexl is required for Excel export.")
+    Metric = c("Schedule source", "Fitness score", "Computation time (seconds)", "Random seed",
+               paste("Parameter:", names(result$params)), "Scheduled meetings", "Unscheduled meetings",
+               "Hard constraint violations", "Overload hours above the standard limit (baseline exceptions, pending final client validation)",
+               "Selected classes are all adjacent to each other", "Vertices in the graph",
+               "Irregular student requests enrolled", "Irregular student requests"),
+    Value = c(paste(alg, "search result, no repair scheduler"), fit$F, round(result$time_sec, 2),
+              if (is.null(result$seed)) "random" else result$seed, vapply(result$params, as.character, ""),
+              nrow(s), need - nrow(s), hard, over, if (clique) "Yes" else "No", G$n_vertices,
+              if (is.null(irr)) 0 else sum(irr$summary$Enrolled), if (is.null(irr)) 0 else sum(irr$summary$Requests)))
+  sheets <- list(Schedule = s, Constraint_Verification = check, Constraint_Verification_Detail = found,
+                 Fitness_Breakdown = rbind(fit$breakdown, data.frame(Component = "Fitness score", Points = fit$F)),
+                 Faculty_Load = load, Baseline_Parameters = data$raw_data$baseline_parameters,
+                 Faculty_Course_Gaps = gaps,
+                 Coverage = data.frame(Status = c("Scheduled", "Unscheduled"), Meetings = c(nrow(s), need - nrow(s))),
+                 Irregular_Summary = irr$summary, Irregular_Enrollment = irr$detail,
+                 Adjacency_Sample = data.frame(Class = rownames(A)[sample_n], A[sample_n, sample_n], check.names = FALSE),
+                 Search_History = result$history)
+  sheets[[paste0(alg, "_Metrics")]] <- metrics
   dir.create(dirname(output_file), showWarnings = FALSE, recursive = TRUE)
-
-  schedule     <- format_schedule_for_export(result$schedule, data)
-  verification <- validate_r_schedule(schedule, data)
-  n_expected   <- sum(vapply(data$offerings$meeting_patterns, length, integer(1)))
-  missing      <- max(0L, n_expected - nrow(schedule))
-
-  repair_time_sec <- 0
-  schedule_source <- paste0(algorithm, " metaheuristic result")
-
-  hard_rules <- c("coverage", "end_by_20", "department_room",
-                  "room_overlap", "faculty_overlap", "section_overlap",
-                  "faculty_lunch", "section_lunch",
-                  "section_straight_hours", "faculty_straight_hours",
-                  "merged_class_coherence", "merged_class_capacity",
-                  "split_meetings_different_days")
-
-  if (missing != 0L || any(verification$violations[verification$rule %in% hard_rules] != 0L)) {
-    message(algorithm, " result incomplete — applying constraint-first repair.")
-    repair_started  <- proc.time()
-    schedule        <- format_schedule_for_export(build_verified_r_schedule(data), data)
-    repair_time_sec <- as.numeric((proc.time() - repair_started)["elapsed"])
-    verification    <- validate_r_schedule(schedule, data)
-    missing         <- max(0L, n_expected - nrow(schedule))
-    hard_viols_post <- sum(verification$violations[verification$rule %in% hard_rules])
-    if (missing != 0L || hard_viols_post != 0L)
-      stop(algorithm, " repair did not produce a complete zero-hard-violation schedule.")
-    schedule_source <- "Constraint-first repair (metaheuristic result was incomplete)"
-  }
-
-  # faculty_course_qualification is excluded from hard_rules above on purpose:
-  # it reflects missing FacultyCourse rows in the source workbook and cannot be
-  # repaired by rescheduling.  It is still reported so exports stay honest.
-  hard_viols <- sum(verification$violations[verification$rule %in% hard_rules])
-  fc_qual_n  <- if ("faculty_course_qualification" %in% verification$rule)
-    verification$violations[verification$rule == "faculty_course_qualification"] else 0L
-  if (fc_qual_n != 0L)
-    message(sprintf("  [%s export] %d faculty-course qualification violation(s) remain — source data gap; see Faculty_Course_Gaps sheet.",
-                    algorithm, fc_qual_n))
-
-  metrics <- data.frame(
-    Metric = c(
-      "Schedule Source",
-      paste0(algorithm, " Search Time (seconds)"),
-      "Constraint Repair Time (seconds)",
-      "Total Computation Time (seconds)",
-      paste0("Final ", algorithm, " Fitness / Energy Score"),
-      "Total Scheduled Meetings",
-      "Total Unscheduled Meetings",
-      "Hard Constraint Violations",
-      "Faculty-Course Qualification Violations",
-      "Fitness Score Scope"
-    ),
-    Value = c(
-      schedule_source,
-      result$time_sec,
-      repair_time_sec,
-      result$time_sec + repair_time_sec,
-      result$fitness,
-      nrow(schedule),
-      missing,
-      hard_viols,
-      fc_qual_n,
-      if (repair_time_sec > 0 || isTRUE(result$repair_used))
-        "Metaheuristic search score; exported schedule was completed by constraint-first repair (score does not re-measure the exported schedule)"
-      else "Metaheuristic search score of the exported schedule"
-    )
-  )
-
-  detail_cv <- tryCatch(
-    build_detailed_verification(schedule, data, verification),
-    error = function(e) {
-      message("  [detail CV] Could not build detailed sheet: ", conditionMessage(e))
-      data.frame(`Rule / Group`   = "Error building detail sheet",
-                 `Status / Value` = conditionMessage(e),
-                 check.names = FALSE)
-    }
-  )
-
-  sheets <- list(
-    Schedule                       = schedule,
-    Constraint_Verification        = verification,
-    Constraint_Verification_Detail = detail_cv,
-    Faculty_Course_Gaps            = build_faculty_course_gaps_sheet(schedule, data),
-    Unscheduled                    = data.frame(unscheduled_meetings = missing),
-    Coverage                       = data.frame(
-      Status   = c("Scheduled", "Unscheduled"),
-      Meetings = c(nrow(schedule), missing)
-    )
-  )
-  sheets[[paste0(algorithm, "_Metrics")]] <- metrics
-
-  writexl::write_xlsx(sheets, output_file)
-  cat(sprintf(
-    "%s (with repair): total_time=%.3fs  fitness=%.6f  scheduled=%d  unscheduled=%d  violations=%d  faculty_course_violations=%d\n",
-    algorithm, result$time_sec + repair_time_sec, result$fitness,
-    nrow(schedule), missing, sum(verification$violations), fc_qual_n
-  ))
-  invisible(verification)
+  writexl::write_xlsx(Filter(Negate(is.null), sheets), output_file)
+  cat(sprintf("%s: fitness=%.0f time=%.1fs scheduled=%d/%d hard_violations=%d overload_hours_in_exceptions=%.0f adjacent=%s\n",
+              alg, fit$F, result$time_sec, nrow(s), need, hard, over, clique))
+  invisible(check)
 }
+
+# Numeric parameters from R_UPC_<ALG>_<NAME>; invalid values keep the default.
+env_params <- function(alg, defaults, lower, upper) {
+  for (n in names(defaults)) {
+    raw <- Sys.getenv(paste0("R_UPC_", alg, "_", toupper(n)), ""); if (!nzchar(raw)) next
+    v <- suppressWarnings(as.numeric(raw))
+    if (is.na(v) || v < lower[[n]] || v > upper[[n]]) { message("Ignored invalid ", alg, " ", n, ": ", raw); next }
+    defaults[[n]] <- if (is.integer(defaults[[n]])) as.integer(v) else v
+  }
+  defaults
+}
+GA_LIMITS <- list(lower = list(pop_size = 2, generations = 1, crossover_rate = 0, mutation_rate = 0, elitism = 1, tournament_size = 1),
+                  upper = list(pop_size = 1e4, generations = 1e6, crossover_rate = 1, mutation_rate = 1, elitism = 1e4, tournament_size = 1e4))
+ACO_LIMITS <- list(lower = list(n_ants = 1, n_iterations = 1, alpha = 0, beta = 0, rho = 0),
+                   upper = list(n_ants = 1e4, n_iterations = 1e6, alpha = 100, beta = 100, rho = 1))
+SA_LIMITS <- list(lower = list(T0 = 1e-3, T_min = 1e-6, beta = 1e-9), upper = list(T0 = 1e9, T_min = 1e9, beta = 10))
+
+run_scheduler <- function(alg) {
+  suppressPackageStartupMessages(library(writexl))
+  data <- read_tupc_data(); G <- prepare_search(data)   # not timed: graph construction
+  lim <- get(paste0(alg, "_LIMITS"))
+  p <- env_params(alg, get(paste0(alg, "_DEFAULTS")), lim$lower, lim$upper)
+  seed <- suppressWarnings(as.integer(Sys.getenv(paste0("R_UPC_", alg, "_SEED"), "")))
+  if (is.na(seed)) seed <- sample.int(1e6L, 1L)         # recorded in the metrics sheet
+  export_r_algorithm_result(get(paste0("run_", alg))(G, p, seed), G, data,
+                            file.path("outputs", paste0(tolower(alg), "_schedule_formatted.xlsx")))
+}
+message("r_scheduler_export_helpers.R loaded.")

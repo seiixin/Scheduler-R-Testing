@@ -1,3 +1,5 @@
+> **Paalala (Disyembre 30, 2026):** Luma na ang dokumentong ito. Inilalarawan nito ang dating code na may sampled nodes at hiwalay na repair scheduler. Para sa kasalukuyang logic, tingnan ang `processflow.md`.
+
 # TUPC Scheduling System — Data Diagram & Flow Sketch
 
 ---

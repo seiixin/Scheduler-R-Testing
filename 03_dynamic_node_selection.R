@@ -1,430 +1,356 @@
 ###############################################################################
-# 03_dynamic_node_selection.R — Dynamic Graph Reduction & Node Management
-# Eliminates conflicting nodes dynamically during selection process
+# 03_dynamic_node_selection.R - Dynamic node selection shared by GA, ACO, SA
+#
+# A schedule `st` holds the selected class of every unit plus the occupied hours
+# of each section, faculty and room as bit masks.  Selecting a class removes the
+# vertices that are no longer adjacent, including those breaking the dynamic
+# hard rules: 4 straight hours and a lunch hour (students and faculty), student
+# vacant time of at most 2 hours, faculty load and weekly faculty waiting time.
+#
+# There is no separate repair scheduler.  When no vertex is left for a class,
+# "the software must select other vertices" (proposal): classes of the blocking
+# sections are released and selected again.
 ###############################################################################
+if (!exists("build_schedule_graph")) source("02_graph_construction.R")
 
-if (!exists("require_packages")) source("02_graph_construction.R")
-require_packages(c("dplyr", "tidyr"))
+empty_schedule <- function(G) list(
+  sec = matrix(0L, length(G$section_ids), 5L), fac = matrix(0L, nrow(G$fac), 5L),
+  room = matrix(0L, nrow(G$rooms), 5L), load = integer(nrow(G$fac)),
+  uf = integer(G$n_units), ur = integer(G$n_units),          # faculty, room (0 = none)
+  us = matrix(0L, G$n_units, max(G$n_meet)), uw = numeric(G$n_units))   # slots, weight
 
-DynamicGraph <- setRefClass("DynamicGraph",
-  fields = list(
-    nodes = "tbl_df",
-    adjacency = "ANY",
-    active_mask = "logical",
-    active_remaining = "integer",
-    n_nodes = "integer",
-    selected_ids = "integer",
-    selected_nodes_df = "tbl_df",
-    data = "list",
-    offerings_coverage = "list"
-  ),
-  methods = list(
-    initialize = function(nodes, adjacency_matrix, data_ref) {
-      nodes <<- nodes
-      adjacency <<- adjacency_matrix
-      n_nodes <<- nrow(nodes)
-      active_mask <<- rep(TRUE, n_nodes)
-      active_remaining <<- n_nodes
-      selected_ids <<- integer(0)
-      selected_nodes_df <<- tibble()
-      data <<- data_ref
-      coverage <- as.list(rep(0, nrow(data_ref$offerings)))
-      names(coverage) <- as.character(data_ref$offerings$offering_id)
-      offerings_coverage <<- coverage
-    },
+sample1 <- function(x, prob = NULL) if (length(x) == 1L) x else x[sample.int(length(x), 1L, prob = prob)]
 
-    member_offering_ids_for_node = function(node_id) {
-      nr <- nodes[node_id, , drop = FALSE]
-      if ("member_offering_ids" %in% names(nr)) {
-        m <- nr$member_offering_ids[[1]]
-        if (length(m)) return(as.integer(m))
-      }
-      as.integer(nr$offering_id[1])
-    },
-
-    member_section_ids_for_node = function(node_id) {
-      nr <- nodes[node_id, , drop = FALSE]
-      if ("member_section_ids" %in% names(nr)) {
-        m <- nr$member_section_ids[[1]]
-        if (length(m)) return(as.character(m))
-      }
-      as.character(nr$section_id[1])
-    },
-
-    get_active_nodes = function() {
-      which(active_mask)
-    },
-
-    get_node = function(node_id) {
-      nodes %>% filter(node_id == !!node_id)
-    },
-
-    is_compatible_with_selected = function(node_id) {
-      if (!active_mask[node_id]) return(FALSE)
-      if (length(selected_ids) == 0) return(TRUE)
-      all(adjacency[node_id, selected_ids] == 1)
-    },
-
-    get_conflicts_for_node = function(node_id) {
-      if (!active_mask[node_id]) return(integer(0))
-      which(adjacency[node_id, ] == 0 & active_mask)
-    },
-
-    dynamic_conflict_check = function(node_row) {
-      if (nrow(selected_nodes_df) == 0) return(FALSE)
-      FALSE
-    },
-
-    get_expanded_selected_nodes = function() {
-      if (length(selected_ids) == 0L) return(tibble())
-      rows <- list()
-      k <- 1L
-      for (nid in selected_ids) {
-        nr <- nodes[nid, , drop = FALSE]
-        memb_oids <- if ("member_offering_ids" %in% names(nr) && length(nr$member_offering_ids[[1]])) {
-          as.integer(nr$member_offering_ids[[1]])
-        } else as.integer(nr$offering_id[1])
-        memb_students <- if ("member_student_counts" %in% names(nr) && length(nr$member_student_counts[[1]])) {
-          as.integer(nr$member_student_counts[[1]])
-        } else {
-          sec_id <- if (length(nr$section_id)) as.character(nr$section_id[1]) else NA_character_
-          sc <- data$sections$student_count[data$sections$section_id == sec_id]
-          if (length(sc) && !is.na(sc)) as.integer(sc) else 40L
-        }
-        for (mi in seq_along(memb_oids)) {
-          oid <- memb_oids[mi]
-          off_row <- data$offerings[data$offerings$offering_id == oid, , drop = FALSE]
-          sc_val <- if (length(memb_students) >= mi) memb_students[mi] else {
-            if (nrow(off_row) && !is.null(off_row$student_count) && length(off_row$student_count) && !is.na(off_row$student_count)) {
-              as.integer(off_row$student_count[1])
-            } else 40L
-          }
-          sec_id_val <- if (nrow(off_row)) as.character(off_row$section_id[1]) else as.character(nr$section_id[1])
-          course_code_val <- if (nrow(off_row)) as.character(off_row$course_code[1]) else as.character(nr$course_code[1])
-          rows[[k]] <- data.frame(
-            node_id = as.integer(nr$node_id[1]),
-            offering_id = as.integer(oid),
-            course_code = course_code_val,
-            section_id = sec_id_val,
-            faculty_id = as.character(nr$faculty_id[1]),
-            meeting_idx = as.integer(nr$meeting_idx[1]),
-            n_meetings = as.integer(nr$n_meetings[1]),
-            day = as.character(nr$day[1]),
-            hour_start = as.integer(nr$hour_start[1]),
-            hour_end = as.integer(nr$hour_end[1]),
-            duration = as.integer(nr$duration[1]),
-            room_id = as.character(nr$room_id[1]),
-            room_type = as.character(nr$room_type[1]),
-            room_cap = as.integer(nr$room_cap[1]),
-            base_weight = as.integer(nr$base_weight[1]),
-            is_lab = isTRUE(nr$is_lab[1]),
-            is_hard = isTRUE(nr$is_hard[1]),
-            requires_twice_weekly = isTRUE(nr$requires_twice_weekly[1]),
-            time_slot_ids = I(list(nr$time_slot_ids[[1]])),
-            stringsAsFactors = FALSE
-          )
-          k <- k + 1L
-        }
-      }
-      do.call(rbind, rows) %>% as_tibble()
-    },
-
-    select_node = function(node_id) {
-      if (!active_mask[node_id]) {
-        return(FALSE)
-      }
-
-      node_row <- nodes[node_id, , drop = FALSE]
-      if (nrow(node_row) == 0) return(FALSE)
-
-      if (!is_compatible_with_selected(node_id)) {
-        active_mask[node_id] <<- FALSE
-        active_remaining <<- active_remaining - 1L
-        return(FALSE)
-      }
-
-      if (dynamic_conflict_check(node_row)) {
-        active_mask[node_id] <<- FALSE
-        active_remaining <<- active_remaining - 1L
-        return(FALSE)
-      }
-
-      selected_ids <<- c(selected_ids, node_id)
-      selected_nodes_df <<- rbind(selected_nodes_df, node_row)
-
-      member_oids <- .self$member_offering_ids_for_node(node_id)
-      for (oid in member_oids) {
-        off_id_chr <- as.character(oid)
-        if (!is.null(offerings_coverage[[off_id_chr]])) {
-          offerings_coverage[[off_id_chr]] <<- offerings_coverage[[off_id_chr]] + 1L
-        }
-      }
-
-      conf_mask <- adjacency[node_id, ] == 0L
-      conf_mask[node_id] <- TRUE
-      newly_deactivated <- sum(active_mask & conf_mask)
-      active_mask[conf_mask] <<- FALSE
-      active_remaining <<- active_remaining - newly_deactivated
-
-      TRUE
-    },
-
-    eliminate_dynamic_conflicts = function(selected_row) {
-      to_eliminate <- integer(0)
-      active_count <- sum(active_mask)
-      if (active_count == 0L) return(to_eliminate)
-      if (active_count > 800L) return(to_eliminate)
-      # For merged units, straight-hour elimination must apply to every member
-      # section and the shared faculty.  Use the graph node directly if available.
-      sel_nid <- as.integer(selected_row$node_id[1])
-      if (!is.na(sel_nid) && sel_nid > 0L && sel_nid <= n_nodes) {
-        selected_sections <- .self$member_section_ids_for_node(sel_nid)
-      } else {
-        selected_sections <- as.character(selected_row$section_id)[1]
-      }
-      selected_faculty <- as.character(selected_row$faculty_id)[1]
-      selected_day <- as.character(selected_row$day)[1]
-      selected_start <- as.integer(selected_row$hour_start)[1]
-      selected_end <- as.integer(selected_row$hour_end)[1]
-      sel_hours <- selected_start:(selected_end - 1L)
-      prior_section <- tibble()
-      prior_faculty <- tibble()
-      if (nrow(selected_nodes_df) > 0) {
-        # Gather all prior placements on this day that share ANY member section.
-        all_sec_any <- character(0)
-        for (i in seq_len(nrow(selected_nodes_df))) {
-          nid_i <- as.integer(selected_nodes_df$node_id[i])
-          if (!is.na(nid_i) && nid_i > 0L && nid_i <= n_nodes) {
-            ss <- .self$member_section_ids_for_node(nid_i)
-          } else ss <- as.character(selected_nodes_df$section_id[i])
-          if (any(ss %in% selected_sections)) all_sec_any <- c(all_sec_any, ss)
-        }
-        all_sec_any <- unique(all_sec_any)
-        # Instead of exact section match, build a combined view by checking
-        # each existing selected node's overlap with the incoming sections.
-        for (i in seq_len(nrow(selected_nodes_df))) {
-          nid_i <- as.integer(selected_nodes_df$node_id[i])
-          if (!is.na(nid_i) && nid_i > 0L && nid_i <= n_nodes) {
-            s_i <- .self$member_section_ids_for_node(nid_i)
-          } else s_i <- as.character(selected_nodes_df$section_id[i])
-          if (any(s_i %in% selected_sections) && selected_nodes_df$day[i] == selected_day) {
-            prior_section <- bind_rows(prior_section, selected_nodes_df[i, , drop = FALSE])
-          }
-          if (selected_nodes_df$faculty_id[i] == selected_faculty && selected_nodes_df$day[i] == selected_day) {
-            prior_faculty <- bind_rows(prior_faculty, selected_nodes_df[i, , drop = FALSE])
-          }
-        }
-      }
-      get_hrs <- function(df) {
-        hrs <- integer(0)
-        for (i in seq_len(nrow(df))) {
-          tids <- unlist(df$time_slot_ids[[i]])
-          for (tid in tids) {
-            h <- data$time_slots$hour_start[data$time_slots$time_slot_id == tid][1]
-            if (!is.na(h)) hrs <- c(hrs, as.integer(h))
-          }
-        }
-        sort(unique(hrs))
-      }
-      sec_hours <- get_hrs(prior_section)
-      fac_hours <- get_hrs(prior_faculty)
-      if (length(sec_hours) + length(sel_hours) < 4L && 
-          length(fac_hours) + length(sel_hours) < 4L) {
-        return(to_eliminate)
-      }
-      mask_sec_vec <- logical(n_nodes)
-      mask_fac_vec <- as.character(nodes$faculty_id) == selected_faculty &
-                     as.character(nodes$day) == selected_day & active_mask
-      for (ss in selected_sections) {
-        # Use member_section_ids check first; fall back to rep section_id.
-        match_ss <- rep(FALSE, n_nodes)
-        if ("member_section_ids" %in% names(nodes)) {
-          for (aid in which(active_mask & as.character(nodes$day) == selected_day)) {
-            m <- nodes$member_section_ids[[aid]]
-            if (length(m) && any(as.character(ss) %in% as.character(m))) match_ss[aid] <- TRUE
-          }
-        }
-        match_ss <- match_ss | (as.character(nodes$section_id) == as.character(ss))
-        mask_sec_vec <- mask_sec_vec | match_ss
-      }
-      mask_sec_vec <- mask_sec_vec & as.character(nodes$day) == selected_day & active_mask
-      check_idx <- unique(c(which(mask_sec_vec), which(mask_fac_vec)))
-      if (length(check_idx) == 0L) return(to_eliminate)
-      check_consec <- function(prior, sel, cand, lim = 4L) {
-        all_h <- sort(unique(c(prior, sel, cand)))
-        if (length(all_h) <= lim) return(FALSE)
-        r <- rle(diff(all_h))
-        any(r$values == 1L & r$lengths >= (lim - 1L))
-      }
-      for (aid in check_idx) {
-        cand <- nodes[aid, ]
-        cstart <- as.integer(cand$hour_start)[1]
-        cend <- as.integer(cand$hour_end)[1]
-        chrs <- cstart:(cend - 1L)
-        cand_secs <- if ("member_section_ids" %in% names(cand) && length(cand$member_section_ids[[1]])) {
-          as.character(cand$member_section_ids[[1]])
-        } else as.character(cand$section_id[1])
-        cf <- as.character(cand$faculty_id[1])
-        bad <- FALSE
-        if (any(cand_secs %in% selected_sections) && length(sec_hours) > 0L) {
-          bad <- check_consec(sec_hours, sel_hours, chrs, 4L)
-        }
-        if (!bad && cf == selected_faculty && length(fac_hours) > 0L) {
-          bad <- check_consec(fac_hours, sel_hours, chrs, 4L)
-        }
-        if (bad) to_eliminate <- c(to_eliminate, aid)
-      }
-      unique(to_eliminate)
-    },
-
-    undo_last_selection = function() {
-      if (length(selected_ids) == 0L) return(FALSE)
-      last_id <- selected_ids[length(selected_ids)]
-      selected_ids <<- selected_ids[-length(selected_ids)]
-      if (nrow(selected_nodes_df) > 0L) {
-        selected_nodes_df <<- selected_nodes_df[-nrow(selected_nodes_df), ]
-      }
-
-      member_oids <- .self$member_offering_ids_for_node(last_id)
-      for (oid in member_oids) {
-        off_id_chr <- as.character(oid)
-        if (!is.null(offerings_coverage[[off_id_chr]])) {
-          offerings_coverage[[off_id_chr]] <<- max(0L, offerings_coverage[[off_id_chr]] - 1L)
-        }
-      }
-
-      active_mask <<- rep(TRUE, n_nodes)
-      for (sid in selected_ids) {
-        confs <- which(adjacency[sid, ] == 0L)
-        active_mask[confs] <<- FALSE
-        active_mask[sid] <<- FALSE
-      }
-      active_remaining <<- sum(active_mask)
-      TRUE
-    },
-
-    reset = function() {
-      active_mask <<- rep(TRUE, n_nodes)
-      active_remaining <<- n_nodes
-      selected_ids <<- integer(0)
-      selected_nodes_df <<- tibble()
-      coverage <- as.list(rep(0L, nrow(data$offerings)))
-      names(coverage) <- as.character(data$offerings$offering_id)
-      offerings_coverage <<- coverage
-    },
-
-    get_coverage = function() {
-      required <- vapply(seq_len(nrow(data$offerings)), function(i) {
-        pat <- data$offerings$meeting_patterns[[i]]
-        max(1L, length(unlist(pat)))
-      }, integer(1))
-      achieved <- as.integer(unlist(offerings_coverage[as.character(data$offerings$offering_id)]))
-      total_offerings <- length(required)
-      covered <- sum(achieved >= required)
-      missing_meetings <- sum(pmax(required - achieved, 0L))
-      list(
-        total_offerings = total_offerings,
-        covered_offerings = covered,
-        coverage_ratio = covered / total_offerings,
-        missing_meetings = missing_meetings,
-        n_selected = length(selected_ids),
-        offerings_coverage_snapshot = offerings_coverage
-      )
-    },
-
-    get_valid_nodes_for_offering = function(offering_id) {
-      # A merged unit hosts multiple offerings; find nodes whose member_offering_ids
-      # includes the requested offering_id.
-      has_memb <- "member_offering_ids" %in% names(nodes)
-      matches <- rep(FALSE, nrow(nodes))
-      if (has_memb) {
-        for (i in which(active_mask)) {
-          m <- nodes$member_offering_ids[[i]]
-          if (length(m) && (as.integer(offering_id) %in% as.integer(m))) matches[i] <- TRUE
-        }
-      }
-      matches <- matches | (as.integer(nodes$offering_id) == as.integer(offering_id))
-      off_nodes <- nodes %>% filter(matches, node_id %in% which(active_mask))
-      off_nodes
-    },
-
-    get_weighted_candidates = function(weight_vec = NULL) {
-      if (is.null(weight_vec)) weight_vec <- nodes$base_weight
-      candidates <- which(active_mask)
-      if (length(candidates) == 0) return(tibble())
-      tibble(node_id = candidates, weight = weight_vec[candidates]) %>%
-        arrange(desc(weight))
-    }
-  )
-)
-
-schedule_greedy_construct <- function(dg, weight_vec = NULL, max_iter = 10000) {
-  dg$reset()
-  if (is.null(weight_vec)) weight_vec <- dg$nodes$base_weight
-
-  has_unit <- "unit_key" %in% names(dg$nodes)
-  if (has_unit) {
-    meeting_groups <- dg$nodes %>%
-      distinct(unit_key, meeting_idx)
-    group_id <- function(df) paste(df$unit_key, df$meeting_idx, sep = "::")
-    cand_filter <- function(uk, midx) {
-      dg$nodes %>%
-        filter(unit_key == !!uk, meeting_idx == !!midx,
-               node_id %in% dg$get_active_nodes())
-    }
-  } else {
-    meeting_groups <- dg$nodes %>%
-      distinct(offering_id, meeting_idx)
-    group_id <- function(df) paste(df$offering_id, df$meeting_idx, sep = "::")
-    cand_filter <- function(oid, midx) {
-      dg$nodes %>%
-        filter(offering_id == !!oid, meeting_idx == !!midx,
-               node_id %in% dg$get_active_nodes())
-    }
+set_class <- function(st, G, u, f, r, slots) {
+  U <- G$units[[u]]; w <- 0; fi <- match(f, U$facs)
+  for (m in seq_along(slots)) {
+    S <- G$slots[[U$pattern[m]]]; d <- S$day[slots[m]]; b <- S$mask[slots[m]]
+    for (s in U$secs) st$sec[s, d] <- bitwOr(st$sec[s, d], b)
+    st$fac[f, d] <- bitwOr(st$fac[f, d], b)
+    st$room[r, d] <- bitwOr(st$room[r, d], b)
+    w <- w + U$weight[[m]][slots[m], fi]
   }
-  failed_groups <- character(0)
-
-  for (iter in 1:max_iter) {
-    selected_groups <- if (nrow(dg$selected_nodes_df) > 0) {
-      group_id(dg$selected_nodes_df)
-    } else character(0)
-    group_keys <- group_id(meeting_groups)
-    remaining <- setdiff(group_keys, c(selected_groups, failed_groups))
-
-    if (length(remaining) == 0) break
-
-    active_ids <- dg$get_active_nodes()
-    active_keys <- group_id(dg$nodes[active_ids, , drop = FALSE])
-    available_counts <- tabulate(match(active_keys, remaining), nbins = length(remaining))
-    if (any(available_counts == 0L)) {
-      failed_groups <- c(failed_groups, remaining[which(available_counts == 0L)])
-      next
-    }
-    group_key <- remaining[which.min(available_counts)]
-    group_parts <- strsplit(group_key, "::", fixed = TRUE)[[1]]
-    id_1 <- group_parts[1]
-    midx <- as.integer(group_parts[2])
-
-    cand <- cand_filter(id_1, midx) %>%
-      mutate(eff_weight = weight_vec[node_id], tie_break = runif(n())) %>%
-      arrange(desc(eff_weight), desc(tie_break))
-
-    if (nrow(cand) == 0) {
-      failed_groups <- c(failed_groups, group_key)
-      next
-    }
-
-    placed <- FALSE
-    for (ci in seq_len(nrow(cand))) {
-      if (dg$select_node(as.integer(cand$node_id[ci]))) {
-        placed <- TRUE
-        break
-      }
-    }
-    if (!placed) failed_groups <- c(failed_groups, group_key)
-  }
-
-  invisible(dg)
+  st$uf[u] <- f; st$ur[u] <- r; st$us[u, seq_along(slots)] <- slots; st$uw[u] <- w
+  st
 }
 
+release_class <- function(st, G, u) {
+  if (st$ur[u] == 0L) return(st)
+  U <- G$units[[u]]; f <- st$uf[u]; r <- st$ur[u]
+  for (m in seq_along(U$pattern)) {
+    S <- G$slots[[U$pattern[m]]]; k <- st$us[u, m]; d <- S$day[k]; b <- S$mask[k]
+    for (s in U$secs) st$sec[s, d] <- st$sec[s, d] - b
+    st$fac[f, d] <- st$fac[f, d] - b
+    st$room[r, d] <- st$room[r, d] - b
+  }
+  st$ur[u] <- 0L; st$us[u, ] <- 0L; st$uw[u] <- 0
+  st
+}
+
+# Hours of faculty f inside the reporting time (0 for faculty without one).
+reported_hours <- function(st, G, f) sum(G$rules$count[bitwAnd(st$fac[f, ], G$report[f]) + 1L])
+class_inside <- function(G, U, f, k) sum(vapply(seq_along(k), function(m)
+  G$rules$count[bitwAnd(G$slots[[U$pattern[m]]]$mask[k[m]], G$report[f]) + 1L], 0L))
+reporting_ok <- function(st, G) all(vapply(which(G$report > 0L), function(f) reported_hours(st, G, f) <= G$quota[f], NA))
+
+# Slots of meeting m still adjacent to everything selected, for faculty f.
+active_slots <- function(st, G, u, m, f, used_days = integer(0), inside = 0L, section_rule = G$rules$section) {
+  U <- G$units[[u]]; S <- G$slots[[U$pattern[m]]]; d <- S$day; b <- S$mask
+  x <- st$fac[f, d]
+  ok <- bitwAnd(x, b) == 0L & G$rules$faculty[bitwOr(x, b) + 1L]
+  if (G$report[f] > 0L)                          # overload outside the reporting time
+    ok <- ok & reported_hours(st, G, f) + inside + G$rules$count[bitwAnd(b, G$report[f]) + 1L] <= G$quota[f]
+  idle <- G$rules$idle                           # weekly waiting time of the faculty
+  short_wait <- sum(idle[st$fac[f, ] + 1L]) - idle[x + 1L] + idle[bitwOr(x, b) + 1L] <= G$wait[f]
+  if (length(used_days)) ok <- ok & !(d %in% used_days)
+  for (s in U$secs) {
+    x <- st$sec[s, d]
+    ok <- ok & bitwAnd(x, b) == 0L & section_rule[bitwOr(x, b) + 1L]
+  }
+  # Later classes can still fill a gap, so a long wait is avoided here and
+  # settled by shorten_waiting() when all classes are selected.
+  if (any(ok & short_wait)) which(ok & short_wait) else which(ok)
+}
+
+# Select vertices for all meetings of unit u (same faculty and room, different
+# days).  score(u, m, f, slots, rooms) gives relative probabilities as a
+# rooms x slots matrix; NULL selects uniformly.  Returns NULL when none is left.
+select_class <- function(st, G, u, f, score = NULL, tries = 4L) {
+  U <- G$units[[u]]; nm <- length(U$pattern)
+  for (t in seq_len(tries)) {
+    chosen <- integer(nm); days <- integer(0); inside <- 0L; rooms <- U$rooms
+    for (m in seq_len(nm)) {
+      S <- G$slots[[U$pattern[m]]]
+      k <- active_slots(st, G, u, m, f, days, inside)
+      if (!length(k)) break
+      free <- matrix(bitwAnd(as.integer(st$room[rooms, S$day[k], drop = FALSE]), rep(S$mask[k], each = length(rooms))) == 0L,
+                     length(rooms))
+      j <- which(free)
+      if (!length(j)) break
+      p <- if (is.null(score)) NULL else score(u, m, f, k, rooms)[j]
+      if (!is.null(p) && !(sum(p) > 0)) p <- NULL
+      j <- sample1(j, p) - 1L
+      chosen[m] <- k[j %/% length(rooms) + 1L]
+      rooms <- rooms[j %% length(rooms) + 1L]
+      days <- c(days, S$day[chosen[m]])
+      inside <- inside + G$rules$count[bitwAnd(S$mask[chosen[m]], G$report[f]) + 1L]
+    }
+    if (all(chosen > 0L)) return(set_class(st, G, u, f, rooms, chosen))
+    if (nm == 1L) break
+  }
+  NULL
+}
+
+# Starting faculty assignment within the overload limits (12 hours plus the
+# exceptions in FacultyInfo).  If the limits cannot be met, the assignment with
+# the least excess is used by every algorithm and validation reports the excess.
+prepare_faculty <- function(G, restarts = 40L) {
+  old <- if (exists(".Random.seed", globalenv())) get(".Random.seed", globalenv()) else NULL
+  on.exit(if (is.null(old)) rm(".Random.seed", envir = globalenv()) else assign(".Random.seed", old, globalenv()))
+  set.seed(2025)
+  h <- G$hours; facs <- lapply(G$units, `[[`, "facs"); ne <- lengths(facs); best <- NULL
+  for (r in seq_len(restarts)) {
+    if (!is.null(best) && best$cost == 0L) break
+    uf <- integer(G$n_units); load <- integer(length(G$cap))
+    todo <- order(ne, -h, runif(G$n_units)); tries <- 0L
+    while (length(todo)) {
+      u <- todo[1L]; todo <- todo[-1L]; fs <- facs[[u]]; tries <- tries + 1L
+      over <- pmax(0L, load[fs] + h[u] - G$cap[fs])
+      if (any(over == 0L) || tries > 3000L) {
+        short <- load[fs] < G$fte[fs]
+        f <- fs[order(over, !short, runif(length(fs)))[1L]]
+      } else {
+        f <- sample1(fs); own <- which(uf == f)
+        for (v in own[order(-ne[own] + runif(length(own)) * 6)]) {
+          uf[v] <- 0L; load[f] <- load[f] - h[v]; todo <- c(todo, v)
+          if (load[f] + h[u] <= G$cap[f]) break
+        }
+      }
+      uf[u] <- f; load[f] <- load[f] + h[u]
+    }
+    for (pass in 1:3) for (f in which(load < G$fte)) {
+      can <- which(vapply(facs, function(x) f %in% x, NA) & uf != f)
+      for (u in can[sample.int(length(can))]) if (load[f] < G$fte[f] && load[uf[u]] - h[u] >= G$fte[uf[u]]) {
+        load[uf[u]] <- load[uf[u]] - h[u]; load[f] <- load[f] + h[u]; uf[u] <- f
+      }
+    }
+    cost <- sum(pmax(0L, load - G$cap)) + sum(pmax(0L, G$fte - load))
+    if (is.null(best) || cost < best$cost) best <- list(cost = cost, uf = uf, load = load)
+  }
+  G$cap_rule <- G$cap; G$cap <- pmax(G$cap, best$load); G$fte_rule <- G$fte; G$fte <- pmin(G$fte, best$load)
+  G$base_faculty <- best$uf
+  G
+}
+
+# Faculty of every unit, always within the limits: start from a valid assignment
+# and apply random moves and exchanges.  `want` = preferred faculty per unit,
+# `score(u)` = relative probability of each qualified faculty of unit u.
+assign_faculty <- function(G, start = G$base_faculty, want = NULL, score = NULL, sweeps = 3L) {
+  uf <- start; h <- G$hours
+  load <- tabulate(rep(uf, h), length(G$cap))
+  for (sweep in seq_len(sweeps)) for (u in sample.int(G$n_units)) {
+    fs <- G$units[[u]]$facs; g <- uf[u]
+    f <- if (!is.null(want)) want[u] else if (length(fs) == 1L) g else
+      sample1(fs, if (is.null(score)) NULL else score(u))
+    if (f == g || f == 0L) next
+    if (load[f] + h[u] <= G$cap[f] && load[g] - h[u] >= G$fte[g]) {
+      uf[u] <- f; load[f] <- load[f] + h[u]; load[g] <- load[g] - h[u]
+    } else {                                     # exchange two classes
+      v <- which(uf == f)
+      v <- v[load[f] - h[v] + h[u] <= G$cap[f] & load[f] - h[v] + h[u] >= G$fte[f] &
+             load[g] - h[u] + h[v] <= G$cap[g] & load[g] - h[u] + h[v] >= G$fte[g]]
+      v <- v[vapply(G$units[v], function(U) g %in% U$facs, NA)]
+      if (!is.null(want)) v <- v[want[v] != f]
+      if (!length(v)) next
+      v <- sample1(v)
+      uf[u] <- f; uf[v] <- g
+      load[f] <- load[f] + h[u] - h[v]; load[g] <- load[g] - h[u] + h[v]
+    }
+  }
+  list(uf = uf, load = load)
+}
+
+change_faculty <- function(st, G, u, f) {
+  g <- st$uf[u]
+  if (g > 0L) st$load[g] <- st$load[g] - G$hours[u]
+  st$load[f] <- st$load[f] + G$hours[u]; st$uf[u] <- f
+  st
+}
+
+# Build a complete schedule.  `pref` (uf, ur, us, and `start`, a valid
+# faculty assignment) gives the classes to keep
+# where they are still compatible; everything else is selected dynamically.
+# A selection that keeps running into dead ends is started again, each time
+# keeping fewer of the inherited classes.
+construct_schedule <- function(G, pref = NULL, score = NULL, faculty_score = NULL, restarts = 40L) {
+  for (i in seq_len(restarts)) {
+    if (!is.null(pref) && i > 1L) pref$ur[runif(G$n_units) < i / restarts] <- 0L
+    if (i > restarts / 2) pref <- NULL
+    st <- construct_once(G, pref, score, faculty_score)
+    if (all(st$ur > 0L)) break
+  }
+  st
+}
+
+construct_once <- function(G, pref, score, faculty_score, max_release = 800L) {
+  st <- empty_schedule(G)
+  a <- if (is.null(pref)) assign_faculty(G, score = faculty_score) else
+    assign_faculty(G, pref$start, pref$uf, sweeps = 2L)
+  st$uf <- a$uf; st$load <- a$load
+  if (!is.null(pref)) {
+    for (u in sample.int(G$n_units)) {
+      if (pref$ur[u] == 0L || pref$uf[u] != st$uf[u]) next
+      U <- G$units[[u]]; nm <- length(U$pattern); k <- pref$us[u, seq_len(nm)]; f <- st$uf[u]
+      ok <- G$report[f] == 0L || reported_hours(st, G, f) + class_inside(G, U, f, k) <= G$quota[f]
+      if (ok) for (m in seq_len(nm)) {
+        S <- G$slots[[U$pattern[m]]]; d <- S$day[k[m]]; b <- S$mask[k[m]]
+        # vacant time is checked after all inherited classes are in place
+        x <- st$sec[U$secs, d]; y <- st$fac[f, d]
+        if (bitwAnd(st$room[pref$ur[u], d], b) != 0L || bitwAnd(y, b) != 0L ||
+            any(bitwAnd(x, b) != 0L) || !G$rules$faculty[bitwOr(y, b) + 1L] ||
+            !all(G$rules$faculty[bitwOr(x, b) + 1L])) { ok <- FALSE; break }
+      }
+      if (ok) st <- set_class(st, G, u, f, pref$ur[u], k)
+    }
+    st <- release_invalid_days(st, G)
+  }
+  st <- fill_schedule(st, G, score, max_release)
+  if (all(st$ur > 0L)) shorten_waiting(st, G) else st
+}
+
+# Move classes of faculty above the weekly waiting limit to other vertices.
+shorten_waiting <- function(st, G, tries = 1500L) {
+  excess <- function(st) pmax(0, rowSums(matrix(G$rules$idle[st$fac + 1L], nrow(st$fac))) - G$wait)
+  e <- excess(st)
+  for (i in seq_len(tries)) {
+    if (!any(e > 0)) return(st)
+    f <- sample1(which(e > 0))
+    new <- local_move(st, G, "relocate", sample1(which(st$uf == f)), check_wait = FALSE)
+    if (is.null(new)) next
+    e2 <- excess(new)
+    if (sum(e2) <= sum(e)) { st <- new; e <- e2 }
+  }
+  for (u in which(st$uf %in% which(e > 0))) st <- release_class(st, G, u)   # not valid: start again
+  st
+}
+
+faculty_wait_ok <- function(st, G) rowSums(matrix(G$rules$idle[st$fac + 1L], nrow(st$fac))) <= G$wait
+
+section_days_ok <- function(st, G) matrix(G$rules$section[st$sec + 1L], nrow(st$sec))
+
+release_invalid_days <- function(st, G) {
+  repeat {
+    bad <- which(!section_days_ok(st, G), arr.ind = TRUE)
+    if (!nrow(bad)) return(st)
+    us <- G$by_section[[bad[1L, 1L]]]; us <- us[st$ur[us] > 0L]
+    on_day <- us[vapply(us, function(u) bad[1L, 2L] %in% unit_days(st, G, u), NA)]
+    st <- release_class(st, G, sample1(on_day))
+  }
+}
+
+unit_days <- function(st, G, u) {
+  p <- G$units[[u]]$pattern
+  vapply(seq_along(p), function(m) G$slots[[p[m]]]$day[st$us[u, m]], 0L)
+}
+
+fill_schedule <- function(st, G, score, max_release) {
+  todo <- which(st$ur == 0L)
+  nsec <- lengths(lapply(G$units, `[[`, "secs"))
+  # Classes of 9 hours or more (three long meetings) first, then longest meetings, random within equal length.
+  arrange <- function(x) x[order(-(G$hours[x] >= 9L), -(nsec[x] > 1L), -vapply(G$units[x], function(U) max(U$pattern), 0L), runif(length(x)))]
+  todo <- arrange(todo); released <- 0L; fails <- integer(G$n_units)
+  while (length(todo) && released < max_release) {
+    u <- todo[1L]; U <- G$units[[u]]
+    new <- select_class(st, G, u, st$uf[u], score)
+    if (is.null(new)) {                          # other qualified faculty
+      fs <- setdiff(U$facs, st$uf[u])
+      fs <- fs[st$load[fs] + G$hours[u] <= G$cap[fs]]
+      if (st$load[st$uf[u]] - G$hours[u] < G$fte[st$uf[u]]) fs <- integer(0)
+      for (f in fs[sample.int(length(fs))]) {
+        new <- select_class(change_faculty(st, G, u, f), G, u, f, score, 1L)
+        if (!is.null(new)) break
+      }
+    }
+    if (!is.null(new)) { st <- new; todo <- todo[-1L]; next }
+    # Nothing left: release the section's classes; after repeated failures also
+    # those sharing the faculty or the rooms.
+    fails[u] <- fails[u] + 1L
+    out <- unlist(G$by_section[U$secs])
+    if (fails[u] %% 3L == 0L) out <- c(out, which(st$uf == st$uf[u]))
+    if (fails[u] %% 5L == 0L) { v <- which(st$ur %in% U$rooms); out <- c(out, v[runif(length(v)) < .3]) }
+    out <- unique(out[st$ur[out] > 0L])
+    for (v in out) st <- release_class(st, G, v)
+    before <- st$ur; st <- release_invalid_days(st, G)
+    out <- c(out, which(before > 0L & st$ur == 0L))
+    released <- released + length(out)
+    todo <- unique(c(u, arrange(c(out, todo[-1L]))))
+  }
+  st
+}
+
+# Replace one or more selected classes by other vertices (SA neighbor, GA
+# mutation).  Returns NULL when the result would break a hard constraint.
+MOVE_TYPES <- c("relocate", "swap", "exchange", "remove")
+local_move <- function(st, G, type = sample(MOVE_TYPES, 1L, prob = c(.4, .2, .2, .2)),
+                       u = sample.int(G$n_units, 1L), check_wait = TRUE) {
+  U <- G$units[[u]]; g <- st$uf[u]
+  if (type == "relocate") {                      # other day, time or room
+    st <- select_class(release_class(st, G, u), G, u, g, NULL, 2L); out <- u
+  } else if (type == "remove") {                 # drop classes of a section, refill
+    own <- G$by_section[[sample1(U$secs)]]; out <- unique(c(u, own[sample.int(length(own), min(2L, length(own)))]))
+    for (v in out) st <- release_class(st, G, v)
+    for (v in out[sample.int(length(out))]) {
+      st <- select_class(st, G, v, st$uf[v], NULL, 2L)
+      if (is.null(st)) return(NULL)
+    }
+  } else {                                       # other faculty, same time if possible
+    fs <- setdiff(U$facs, g); if (!length(fs)) return(NULL)
+    f <- sample1(fs); h <- G$hours; out <- u
+    if (type == "exchange") {                    # trade classes between two faculty
+      v <- which(st$uf == f)
+      v <- v[vapply(G$units[v], function(X) g %in% X$facs, NA)]
+      v <- v[st$load[f] - h[v] + h[u] <= G$cap[f] & st$load[f] - h[v] + h[u] >= G$fte[f] &
+             st$load[g] - h[u] + h[v] <= G$cap[g] & st$load[g] - h[u] + h[v] >= G$fte[g]]
+      if (!length(v)) return(NULL)
+      out <- c(u, sample1(v))
+    } else if (st$load[f] + h[u] > G$cap[f] || st$load[g] - h[u] < G$fte[g]) return(NULL)
+    old <- lapply(out, function(x) list(r = st$ur[x], k = st$us[x, seq_len(G$n_meet[x])]))
+    for (x in out) st <- release_class(st, G, x)
+    st <- change_faculty(st, G, u, f)
+    if (length(out) == 2L) st <- change_faculty(st, G, out[2L], g)
+    for (i in seq_along(out)) {
+      x <- out[i]; fx <- st$uf[x]; k <- old[[i]]$k
+      free <- all(vapply(seq_along(k), function(m) {
+        T <- G$slots[[G$units[[x]]$pattern[m]]]
+        k[m] %in% active_slots(st, G, x, m, fx) && bitwAnd(st$room[old[[i]]$r, T$day[k[m]]], T$mask[k[m]]) == 0L
+      }, NA)) && (G$report[fx] == 0L || reported_hours(st, G, fx) + class_inside(G, G$units[[x]], fx, k) <= G$quota[fx])
+      st <- if (free) set_class(st, G, x, fx, old[[i]]$r, k) else select_class(st, G, x, fx, NULL, 2L)
+      if (is.null(st)) return(NULL)
+    }
+  }
+  if (is.null(st)) return(NULL)
+  secs <- unique(unlist(lapply(G$units[out], `[[`, "secs")))
+  if (all(G$rules$section[st$sec[secs, ] + 1L]) && (!check_wait || all(faculty_wait_ok(st, G)))) st else NULL
+}
+
+is_complete <- function(st, G) all(st$ur > 0L) && all(section_days_ok(st, G)) && all(faculty_wait_ok(st, G)) && reporting_ok(st, G)
+
+# One row per offering meeting, ready for validation, scoring and export.
+schedule_table <- function(st, G, data) {
+  rows <- lapply(which(st$ur > 0L), function(u) {
+    U <- G$units[[u]]; nm <- length(U$pattern); no <- length(U$offerings)
+    k <- st$us[u, seq_len(nm)]
+    data.frame(offering_id = rep(U$offerings, each = nm), meeting_idx = rep(seq_len(nm), no),
+               faculty_id = G$fac$faculty_id[st$uf[u]], room_id = G$rooms$room_id[st$ur[u]],
+               day = DAY_NAMES[rep(mapply(function(d, x) G$slots[[d]]$day[x], U$pattern, k), no)],
+               hour_start = rep(mapply(function(d, x) G$slots[[d]]$start[x], U$pattern, k), no),
+               duration = rep(U$pattern, no))
+  })
+  s <- do.call(rbind, rows); o <- data$offerings; i <- match(s$offering_id, o$offering_id)
+  s$hour_end <- s$hour_start + s$duration
+  s$course_code <- o$course_code[i]; s$section_id <- o$section_id[i]; s$Dept <- o$Dept[i]
+  s$student_count <- o$student_count[i]
+  s$room_cap <- data$rooms$capacity[match(s$room_id, data$rooms$room_id)]
+  s
+}
 message("03_dynamic_node_selection.R loaded.")

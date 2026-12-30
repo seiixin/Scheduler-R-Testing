@@ -1,3 +1,5 @@
+> **Paalala (Disyembre 30, 2026):** Luma na ang dokumentong ito. Inilalarawan nito ang dating code na may sampled nodes at hiwalay na repair scheduler. Para sa kasalukuyang logic, tingnan ang `processflow.md`.
+
 # TUPC Automated Class Scheduling System — Comprehensive Logic Explanation at File Connections
 
 Dokumentong nagpapaliwanag sa lohika, arkitektura, at eksaktong koneksyon ng **16 na file** sa loob ng scheduling system ng Technological University of the Philippines - Cavite (TUPC UCTP - University Course Timetabling Problem).

@@ -227,3 +227,11 @@ ADDENDUM (current code, post faculty-course fix):
   saan nanggaling ang final schedule.
 - Para sa algorithm-comparison runs (raw performance lang ang gusto i-export),
   itakda ang `R_UPC_SA_NO_REPAIR=1` bago patakbuhin ang `sa_scheduler.R`.
+
+-------------------------------------------------------------------
+UPDATE (Disyembre 30, 2026) - sinusunod ang revised-proposal.md:
+
+- Wala nang repair o fallback sa export. Ang SA mismo ang gumagawa ng kumpletong schedule.
+- Cooling: T_k = T0 / (1 + k * beta * T0) hanggang minimum temperature (hindi na T x alpha, walang reheating).
+- Ang huling tinanggap na schedule ang resulta, gaya ng nasa proposal.
+- Hindi na ginagamit ang R_UPC_SA_NO_REPAIR.
